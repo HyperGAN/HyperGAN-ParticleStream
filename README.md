@@ -1,6 +1,6 @@
 # HyperGAN-ParticleStream
 
-HyperGAN trainer-level engine plugin (`particlestream`) bringing ParticleStream's stateful sequential episode memory, online prediction metrics, and domain-agnostic conditional prior manipulators to HyperGAN workflows without leaking episode or memory semantics into HyperGAN core.
+HyperGAN trainer-level engine plugin (`particlestream`) bringing ParticleStream's stateful sequential episode memory, pre-update online prediction metrics, and domain-agnostic conditional prior manipulators to HyperGAN workflows without leaking episode or memory semantics into HyperGAN core.
 
 ## Installation
 
@@ -8,14 +8,26 @@ HyperGAN trainer-level engine plugin (`particlestream`) bringing ParticleStream'
 pip install hypergan-particlestream
 ```
 
-Installing `hypergan-particlestream` registers the `particlestream` engine under the `hypergan.engines` entry point group.
+Installing `hypergan-particlestream` registers the `particlestream` engine under the `hypergan.engines` entry-point group (`particlestream = "hypergan_particlestream:StreamEngine"`).
+
+## Features
+
+- **Strictly Torch-free CLI & Config Validation**: `StreamEngine.resolve_defaults`, `validate_engine_args`, and `metric_definitions` never import PyTorch so `hypergan validate` remains fast and lightweight.
+- **Any Batch Size (`B >= 1`) Lockstep Episode Slots**: Single-stream (`B=1`) and vectorized parallel-episode (`B>1`) training with detached per-slot `mem_state[B, ...]` and selective per-slot `episode_reset[B]` (or `episode_id` transition) resets.
+- **Tier 1 & Tier 2 Recipes**:
+  - **Tier 1**: Run any ParticleGAN recipe (`unified_v20`, `bcap_adam`, etc.) with functional episode memory and pre-update `online_predict` metrics.
+  - **Tier 2**: Activate `VectorFeatureConditionalPrior` or `VectorGAILConditionalPrior` via `ManipulatedPrior` while preserving unwrapped base storage priors for HyperGAN EMA bundles, previews, and interval evaluations.
+- **Bit-Exact Checkpointing & Elastic Resume**: Persists detached `mem_state`, episode tracking, online-prediction RNG, and prior manipulator state under HyperGAN's `engine_state` hook.
+- **Federated & Synchronized Multi-GPU**:
+  - Federated islands (`SingleDeviceIsland` / `ReplicatedIsland`) support `sync_prior_stats` in `("merge", "master", "local")` with incremental multi-round delta tracking and strictly island-local `mem_state`.
+  - Synchronized multi-GPU (`ReplicatedStreamTrainer`) keeps rank-local `mem_state[B_local, ...]`, reduces gradients on shared parameters, and `all_gather`s `(contexts, features)` when `all_gather_prior_stats = true` for bit-exact manipulator parity across ranks.
 
 ## Usage
 
-In a `hypergan-model/1` TOML config:
+Orthogonal combination (`particlegan:unified_v20` defaults + `particlestream` engine):
 
 ```toml
-schema = "hypergan-model/1"
+format = "hypergan-model/1"
 defaults = "particlegan:unified_v20"
 
 [engine]
@@ -30,12 +42,38 @@ sync_prior_stats = "merge"
 all_gather_prior_stats = true
 ```
 
-Or resolve stream defaults directly:
+Or resolve a full ParticleStream preset directly:
 
 ```toml
-schema = "hypergan-model/1"
+format = "hypergan-model/1"
 defaults = "particlestream:gail_core"
 
 [engine]
 name = "particlestream"
+
+[engine.args]
+memory_component = "memory"
+online_predict = true
+sync_prior_stats = "merge"
+all_gather_prior_stats = true
 ```
+
+## Engine Arguments (`[engine.args]`)
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `stream_recipe` | `null` | Named preset from `particlestream.list_stream_recipes()` |
+| `prior_manipulator` | inherited / `"none"` | `"none"`, `"feature"` / `"vector_feature"`, or `"gail"` / `"vector_gail"` |
+| `prior_manipulator_args` | `{}` | Optional keyword overrides forwarded to `Vector*ConditionalPrior` |
+| `memory_component` | `null` | Component name in `[networks]`/`[components]` implementing functional memory |
+| `mem_state_key` | `"mem_state"` | Batch key injected with detached packed `Tensor[B, state_dim]` |
+| `episode_reset_key` | `"episode_reset"` | Batch key for `BoolTensor[B]` per-slot episode resets |
+| `episode_id_key` | `"episode_id"` | Fallback batch key for automatic per-slot episode transition detection |
+| `target_key` | `"real"` | Batch key holding the target tensor for prior manipulation / `online_predict` |
+| `context_key` | `null` | Optional batch key or `components.<name>[.<field>]` path for Tier 2 conditioning context |
+| `online_predict` | `false` | Run detached, RNG-isolated pre-update prediction emitting `online/*` metrics |
+| `online_predict_use_ema` | `false` | Use `ema_graph` / `ema_prior` instead of live modules for `online_predict` |
+| `sync_prior_stats` | `"merge"` | Federated sync mode: `"merge"`, `"master"`, or `"local"` |
+| `all_gather_prior_stats` | `true` | All-gather `(contexts, features)` across ranks in `ReplicatedStreamTrainer` |
+| `reconstruction_weight` | `null` | Optional shorthand override for `PriorManipulator` reconstruction weight |
+| `reconstruction_loss` | `null` | Optional shorthand override: `"mse"`, `"l1"`, `"binary_cross_entropy"`, `"none"` |
