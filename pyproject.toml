@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hypergan-particlestream"
+dynamic = ["version"]
+description = "HyperGAN engine plugin for ParticleStream stateful sequential and online GAN training."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "hypergan>=2.6.0",
+    "particlestream>=0.1.0",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+dev = ["build>=1,<2", "pytest>=8,<10"]
+
+[project.entry-points."hypergan.engines"]
+particlestream = "hypergan_particlestream:StreamEngine"
+
+[project.urls]
+Repository = "https://github.com/HyperGAN/HyperGAN-ParticleStream"
+Issues = "https://github.com/HyperGAN/HyperGAN-ParticleStream/issues"
+Changelog = "https://github.com/HyperGAN/HyperGAN-ParticleStream/blob/master/CHANGELOG.md"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["hypergan_particlestream", "hypergan_particlestream.*"]
+namespaces = false
+
+[tool.setuptools.dynamic]
+version = {attr = "hypergan_particlestream.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--import-mode=importlib", "-ra"]
