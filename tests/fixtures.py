@@ -249,6 +249,19 @@ class StreamConditionedCritic(nn.Module):
         return self.net(torch.cat(parts, dim=-1))
 
 
+class PreviewOverlayComponent(nn.Module):
+    """Non-trainable visualization overlay emitting a different shape than the adversarial target."""
+
+    def __init__(self, in_dim: int = 4, out_dim: int = 12) -> None:
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.out_dim = int(out_dim)
+
+    def forward(self, generated: torch.Tensor) -> torch.Tensor:
+        repeats = (self.out_dim + self.in_dim - 1) // self.in_dim
+        return generated.repeat(1, repeats)[:, : self.out_dim]
+
+
 def make_stream_config(
     *,
     defaults: str = "particlegan:unified_v20",

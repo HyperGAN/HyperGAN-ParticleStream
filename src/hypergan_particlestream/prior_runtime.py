@@ -233,6 +233,25 @@ class StreamStateMixin:
         )
         self._sync_delta_manipulator = shadow
 
+    def _maybe_bind_lazy_context_dim(self, incoming_context_dim: int) -> None:
+        """Lazily bind ``context_dim`` on an untouched manipulator before its first observation."""
+        if (
+            self.prior_manipulator is not None
+            and not self._explicit_context_dim
+            and getattr(self.prior_manipulator, "context_dim", 0) == 0
+            and int(incoming_context_dim) > 0
+            and int(getattr(self.prior_manipulator, "assignment_updates", torch.zeros(())).item()) == 0
+        ):
+            self._resolved_context_dim_override = int(incoming_context_dim)
+            self.prior_manipulator, self.manipulated_prior = build_prior_manipulator(
+                self._engine_args,
+                self.prior,
+                self.graph,
+                self.device,
+                context_dim_override=self._resolved_context_dim_override,
+            )
+            self._reset_sync_delta_manipulator()
+
     def _commit_prior_observations(
         self,
         contexts: torch.Tensor,
@@ -275,7 +294,14 @@ class StreamStateMixin:
 
         if self._memory_component_name is not None:
             mem_module = self.graph.models[self._memory_component_name]
-            ref_dtype = prepared["real"].dtype if isinstance(prepared.get("real"), torch.Tensor) else torch.float32
+            ref_tensor = prepared.get(self._target_key)
+            if not (isinstance(ref_tensor, torch.Tensor) and ref_tensor.is_floating_point()):
+                ref_tensor = prepared.get("real")
+            ref_dtype = (
+                ref_tensor.dtype
+                if isinstance(ref_tensor, torch.Tensor) and ref_tensor.is_floating_point()
+                else torch.float32
+            )
             mem_state = prepare_mem_state(
                 mem_module,
                 self._mem_state,
@@ -363,22 +389,7 @@ class StreamStateMixin:
 
         # If context_key was configured without explicit context_dim, bind context_dim lazily
         # before the first observation is committed.
-        if (
-            self.prior_manipulator is not None
-            and not self._explicit_context_dim
-            and getattr(self.prior_manipulator, "context_dim", 0) == 0
-            and int(ctx.shape[1]) > 0
-            and int(getattr(self.prior_manipulator, "assignment_updates", torch.zeros(())).item()) == 0
-        ):
-            self._resolved_context_dim_override = int(ctx.shape[1])
-            self.prior_manipulator, self.manipulated_prior = build_prior_manipulator(
-                self._engine_args,
-                self.prior,
-                self.graph,
-                self.device,
-                context_dim_override=self._resolved_context_dim_override,
-            )
-            self._reset_sync_delta_manipulator()
+        self._maybe_bind_lazy_context_dim(int(ctx.shape[1]))
 
         if self.prior_manipulator is not None and getattr(self.prior_manipulator, "context_dim", 0) == 0:
             return None
@@ -441,7 +452,21 @@ class StreamStateMixin:
             with torch.no_grad(), ctx_cm:
                 z_pred, _ = pred_prior.sample(batch_size, generator=self._online_predict_stream)
                 pred_ctx = pred_graph.generate(z_pred, batch, prior=pred_prior)
-                pred = generation_output(pred_graph, pred_ctx, self.config["sampling"])
+                if (
+                    self.prior_manipulator is not None
+                    and getattr(pred_prior, "postprocesses_generated", False)
+                ):
+                    pred_ctx["generated"] = pred_prior.postprocess_generated(pred_ctx["generated"])
+                # Resolve the primary adversarial fake binding (e.g. 'generated' [B, D]) rather
+                # than sampling.generated, which may be a visualization/preview overlay component.
+                program = getattr(self, "program", None)
+                terms = getattr(program, "adversarial_terms", ()) if program is not None else ()
+                if terms:
+                    pred = pred_graph.resolve(terms[0].generator_phase.fake.path, pred_ctx)
+                elif isinstance(pred_ctx.get("generated"), torch.Tensor):
+                    pred = pred_ctx["generated"]
+                else:
+                    pred = generation_output(pred_graph, pred_ctx, self.config["sampling"])
                 target = self._resolve_stream_target(batch)
                 if pred.shape != target.shape and pred.numel() == target.numel():
                     pred = pred.reshape(target.shape)
@@ -632,21 +657,8 @@ class StreamStateMixin:
         if self.prior_manipulator is not None:
             if isinstance(saved_manip, Mapping):
                 saved_stats = saved_manip.get("stats_state")
-                if (
-                    isinstance(saved_stats, Mapping)
-                    and not self._explicit_context_dim
-                    and getattr(self.prior_manipulator, "context_dim", 0) == 0
-                    and int(saved_stats.get("context_dim", 0)) > 0
-                ):
-                    self._resolved_context_dim_override = int(saved_stats["context_dim"])
-                    self.prior_manipulator, self.manipulated_prior = build_prior_manipulator(
-                        self._engine_args,
-                        self.prior,
-                        self.graph,
-                        self.device,
-                        context_dim_override=self._resolved_context_dim_override,
-                    )
-                    self._reset_sync_delta_manipulator()
+                if isinstance(saved_stats, Mapping):
+                    self._maybe_bind_lazy_context_dim(int(saved_stats.get("context_dim", 0)))
                 _restore_manipulator_state(
                     self.prior_manipulator,
                     saved_manip,
@@ -725,7 +737,10 @@ class StreamStateMixin:
                 return
             peer_stats = state.get("stats")
             if isinstance(peer_stats, Mapping):
-                merge_fn(state_to_device(dict(peer_stats), self.device), mode="master")
+                self._maybe_bind_lazy_context_dim(int(peer_stats.get("context_dim", 0)))
+                merge_fn = getattr(self.prior_manipulator, "merge_stats_state", None)
+                if callable(merge_fn):
+                    merge_fn(state_to_device(dict(peer_stats), self.device), mode="master")
             return
 
         if self._sync_prior_stats == "merge":
@@ -740,12 +755,18 @@ class StreamStateMixin:
                     int(incoming.get("assignment_updates", 0)) > 0
                     or int(incoming.get("feature_count", 0)) > 0
                 ):
-                    merge_fn(state_to_device(dict(incoming), self.device), mode="merge")
+                    self._maybe_bind_lazy_context_dim(int(incoming.get("context_dim", 0)))
+                    merge_fn = getattr(self.prior_manipulator, "merge_stats_state", None)
+                    if callable(merge_fn):
+                        merge_fn(state_to_device(dict(incoming), self.device), mode="merge")
             else:
                 # Worker adopts Master's cumulative merged snapshot and resets its
                 # incremental delta accumulator for the next round.
                 master_stats = state.get("stats")
                 if isinstance(master_stats, Mapping):
-                    merge_fn(state_to_device(dict(master_stats), self.device), mode="master")
+                    self._maybe_bind_lazy_context_dim(int(master_stats.get("context_dim", 0)))
+                    merge_fn = getattr(self.prior_manipulator, "merge_stats_state", None)
+                    if callable(merge_fn):
+                        merge_fn(state_to_device(dict(master_stats), self.device), mode="master")
                 self._reset_sync_delta_manipulator()
             return

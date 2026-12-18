@@ -484,3 +484,39 @@ def test_tier2_unconditioned_c0_and_lazy_batch_context_key(tmp_path: Path):
         assert math.isfinite(res.metrics["g_loss"])
     finally:
         exe_b.shutdown()
+
+
+def test_online_predict_uses_adversarial_fake_when_sampling_generated_differs():
+    """online_predict resolves the adversarial fake output even when sampling.generated is a differently-shaped preview overlay."""
+    from hypergan.config import config_values, resolve_config
+
+    base = config_values(
+        make_stream_config(
+            defaults="particlestream:gail_core",
+            batch_size=4,
+            steps=4,
+            seed=31,
+            target_dim=4,
+            use_memory=True,
+            engine_args={"memory_component": "memory", "online_predict": True},
+        )
+    )
+    base["components"]["preview_pred"] = {
+        "factory": "tests.fixtures:PreviewOverlayComponent",
+        "args": {"in_dim": 4, "out_dim": 12},
+        "inputs": {"generated": "generated"},
+        "trainable": False,
+    }
+    base["sampling"]["generated"] = "components.preview_pred"
+    cfg = resolve_config(base)
+
+    exe = SingleProcessExecution(cfg)
+    try:
+        exe.start()
+        for step_idx in range(1, 4):
+            res = exe.update()
+            assert res.step == step_idx
+            assert math.isfinite(res.metrics["online/mse"])
+            assert math.isfinite(res.metrics["online/l1"])
+    finally:
+        exe.shutdown()

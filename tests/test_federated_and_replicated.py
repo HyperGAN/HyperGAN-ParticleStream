@@ -214,6 +214,63 @@ def test_federated_multi_round_merge_no_double_counting():
         worker.shutdown()
 
 
+@pytest.mark.parametrize("sync_mode", ["merge", "master"])
+def test_federated_untouched_peer_lazy_context_dim_sync(sync_mode: str):
+    """An untouched Master or Worker with lazy context_dim=0 cleanly adopts peer context_dim on sync."""
+    cfg = make_stream_config(
+        defaults="particlestream:feature_prior",
+        batch_size=4,
+        steps=6,
+        seed=42,
+        obs_dim=8,
+        use_memory=False,
+        engine_args={
+            "context_key": "batch.obs",
+            "sync_prior_stats": sync_mode,
+        },
+    )
+    master = SingleDeviceIsland.from_config(cfg)
+    worker = SingleDeviceIsland.from_config(cfg)
+    try:
+        master.start()
+        worker.start()
+        assert master.trainer.prior_manipulator.context_dim == 0
+        assert worker.trainer.prior_manipulator.context_dim == 0
+
+        # Worker steps first -> lazily binds context_dim=8; Master is still untouched at context_dim=0.
+        worker.update()
+        assert worker.trainer.prior_manipulator.context_dim == 8
+        assert master.trainer.prior_manipulator.context_dim == 0
+
+        w_sync = worker.extract_engine_sync_state()
+        assert w_sync is not None
+        master.apply_engine_sync_state(w_sync, role="master", weight=1.0)
+        if sync_mode == "merge":
+            assert master.trainer.prior_manipulator.context_dim == 8
+            assert int(master.trainer.prior_manipulator.assignment_updates.item()) == 4
+        else:
+            # In master mode, untouched Master ignores worker sync and lazily binds on its own first step.
+            master.update()
+            assert master.trainer.prior_manipulator.context_dim == 8
+
+        # Now test an untouched Worker bootstrapping from Master with lazy context_dim=8!
+        worker2 = SingleDeviceIsland.from_config(cfg)
+        try:
+            worker2.start()
+            assert worker2.trainer.prior_manipulator.context_dim == 0
+            m_sync = master.extract_engine_sync_state()
+            assert m_sync is not None
+            worker2.apply_engine_sync_state(m_sync, role="worker", weight=1.0)
+            assert worker2.trainer.prior_manipulator.context_dim == 8
+            assert int(worker2.trainer.prior_manipulator.assignment_updates.item()) == 4
+            assert math.isfinite(worker2.update().metrics["g_loss"])
+        finally:
+            worker2.shutdown()
+    finally:
+        master.shutdown()
+        worker.shutdown()
+
+
 def _gloo_worker(rank: int, world_size: int, init_file: str, mode: str, out_dir: str) -> None:
     dist.init_process_group(
         backend="gloo",

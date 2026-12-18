@@ -681,6 +681,12 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                     self._sync_unified_v11_g_probe()
                     self._optimizer_step(self.opt_g, "generator")
             finally:
+                clear_rows = getattr(self.opt_g, "clear_sampled_rows", None)
+                if callable(clear_rows):
+                    clear_rows()
+                rec_d = getattr(self.opt_d, "record", None)
+                if rec_d is not None and hasattr(rec_d, "_g_probe_cache"):
+                    rec_d._g_probe_cache = None
                 for sub in saved_bn_tracking:
                     sub.track_running_stats = True
                 for module, flags in saved_flags:
