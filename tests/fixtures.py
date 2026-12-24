@@ -264,7 +264,7 @@ class PreviewOverlayComponent(nn.Module):
 
 def make_stream_config(
     *,
-    defaults: str = "particlegan:unified_v20",
+    defaults: str = "particlegan:unified_v22",
     batch_size: int = 4,
     steps: int = 6,
     seed: int = 42,

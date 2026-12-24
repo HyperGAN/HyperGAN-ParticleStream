@@ -83,7 +83,7 @@ def list_stream_recipes_torch_free() -> tuple[str, ...]:
 def default_stream_recipe_name() -> str:
     """Return the default ParticleStream recipe preset name without importing Torch."""
     mod = _load_particlestream_recipes_module()
-    return str(getattr(mod, "DEFAULT_STREAM_RECIPE", "stateful_unified_v20"))
+    return str(getattr(mod, "DEFAULT_STREAM_RECIPE", "stateful_unified_v22"))
 
 
 @functools.cache

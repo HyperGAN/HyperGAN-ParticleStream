@@ -8,15 +8,15 @@ HyperGAN trainer-level engine plugin (`particlestream`) bringing ParticleStream'
 pip install hypergan-particlestream
 ```
 
-Installing `hypergan-particlestream` registers the `particlestream` engine under the `hypergan.engines` entry-point group (`particlestream = "hypergan_particlestream:StreamEngine"`).
+Installing `hypergan-particlestream` registers the `particlestream` engine under the `hypergan.engines` entry-point group (`particlestream = "hypergan_particlestream:StreamEngine"`). Requires `hypergan>=2.9.0,<3` and `particlestream>=0.4.0` (targeting ParticleGAN `0.20.0` / `unified_v22`).
 
 ## Features
 
 - **Strictly Torch-free CLI & Config Validation**: `StreamEngine.resolve_defaults`, `validate_engine_args`, and `metric_definitions` never import PyTorch so `hypergan validate` remains fast and lightweight.
 - **Any Batch Size (`B >= 1`) Lockstep Episode Slots**: Single-stream (`B=1`) and vectorized parallel-episode (`B>1`) training with detached per-slot `mem_state[B, ...]` and selective per-slot `episode_reset[B]` (or `episode_id` transition) resets.
 - **Tier 1 & Tier 2 Recipes**:
-  - **Tier 1**: Run any ParticleGAN recipe (`unified_v20`, `bcap_adam`, etc.) with functional episode memory and pre-update `online_predict` metrics.
-  - **Tier 2**: Activate `VectorFeatureConditionalPrior` or `VectorGAILConditionalPrior` via `ManipulatedPrior` while preserving unwrapped base storage priors for HyperGAN EMA bundles, previews, and interval evaluations.
+  - **Tier 1**: Run any ParticleGAN recipe (`unified_v22`, `unified_v21`, `unified_v20`, `bcap_adam`, etc.) with functional episode memory and pre-update `online_predict` metrics.
+  - **Tier 2**: Activate `VectorFeatureConditionalPrior` (`feature_prior`) or `VectorGAILConditionalPrior` (`gail_core`) via `ManipulatedPrior` (defaulting to `unified_v22`) while preserving unwrapped base storage priors for HyperGAN EMA bundles, previews, and interval evaluations.
 - **Bit-Exact Checkpointing & Elastic Resume**: Persists detached `mem_state`, episode tracking, online-prediction RNG, and prior manipulator state under HyperGAN's `engine_state` hook.
 - **Federated & Synchronized Multi-GPU**:
   - Federated islands (`SingleDeviceIsland` / `ReplicatedIsland`) support `sync_prior_stats` in `("merge", "master", "local")` with incremental multi-round delta tracking and strictly island-local `mem_state`.
@@ -24,17 +24,17 @@ Installing `hypergan-particlestream` registers the `particlestream` engine under
 
 ## Usage
 
-Orthogonal combination (`particlegan:unified_v20` defaults + `particlestream` engine):
+Orthogonal combination (`particlegan:unified_v22` defaults + `particlestream` engine):
 
 ```toml
 format = "hypergan-model/1"
-defaults = "particlegan:unified_v20"
+defaults = "particlegan:unified_v22"
 
 [engine]
 name = "particlestream"
 
 [engine.args]
-stream_recipe = "stateful_unified_v20"
+stream_recipe = "stateful_unified_v22"
 memory_component = "memory"
 episode_reset_key = "episode_reset"
 online_predict = true
@@ -62,7 +62,7 @@ all_gather_prior_stats = true
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `stream_recipe` | `null` | Named preset from `particlestream.list_stream_recipes()` |
+| `stream_recipe` | `null` | Named preset from `particlestream.list_stream_recipes()` (default `stateful_unified_v22`, plus `fast_weight_unified_v22`, `feature_prior`, `gail_core`, `stateful_unified_v21`, `stateful_unified_v20`, `stateful_bcap_adam`, etc.) |
 | `prior_manipulator` | inherited / `"none"` | `"none"`, `"feature"` / `"vector_feature"`, or `"gail"` / `"vector_gail"` |
 | `prior_manipulator_args` | `{}` | Optional keyword overrides forwarded to `Vector*ConditionalPrior` |
 | `memory_component` | `null` | Component name in `[networks]`/`[components]` implementing functional memory |
