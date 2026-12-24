@@ -23,8 +23,8 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "hypergan>=2.7.0,<3",
-    "particlestream>=0.2.0",
+    "hypergan>=2.9.0,<3",
+    "particlestream>=0.4.0",
 ]
 
 [project.optional-dependencies]
@@ -53,4 +53,5 @@ version = {attr = "hypergan_particlestream.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = ["--import-mode=importlib", "-ra"]

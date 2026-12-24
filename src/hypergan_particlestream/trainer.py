@@ -33,10 +33,11 @@ from .prior_runtime import StreamStateMixin
 class StreamTrainer(StreamStateMixin, ReferenceTrainer):
     """Stateful sequential trainer supporting ``B >= 1`` lockstep episode slots.
 
-    - Tier 1: wraps any HyperGAN/ParticleGAN recipe (e.g. ``unified_v20``,
-      ``bcap_adam``) with detached per-slot functional episode memory
-      ``mem_state[B, ...]``, selective ``episode_reset[B]`` handling, and
-      optional pre-update ``online_predict`` metrics.
+    - Tier 1: wraps any HyperGAN/ParticleGAN recipe (e.g. ``unified_v22``,
+      ``unified_v21``, ``unified_v20``, ``bcap_adam``) with detached per-slot
+      functional episode memory ``mem_state[B, ...]``, selective
+      ``episode_reset[B]`` handling, and optional pre-update ``online_predict``
+      metrics.
     - Tier 2: activates a ``PriorManipulator`` (``VectorFeatureConditionalPrior``
       or ``VectorGAILConditionalPrior``) via ``ManipulatedPrior`` while keeping
       ``self.prior`` / ``self.ema_prior`` as clean base storage priors for

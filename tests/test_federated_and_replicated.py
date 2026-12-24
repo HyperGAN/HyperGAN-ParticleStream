@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import sys
 from typing import Any
 
 import pytest
@@ -301,13 +302,13 @@ def _gloo_worker(rank: int, world_size: int, init_file: str, mode: str, out_dir:
 
         if mode == "tier1":
             cfg = make_stream_config(
-                defaults="particlegan:unified_v20",
+                defaults="particlegan:unified_v22",
                 batch_size=4,
                 steps=6,
                 seed=42,
                 use_memory=True,
                 engine_args={
-                    "stream_recipe": "stateful_unified_v20",
+                    "stream_recipe": "stateful_unified_v22",
                     "memory_component": "memory",
                     "online_predict": True,
                 },
@@ -453,12 +454,20 @@ def test_replicated_stream_trainer_gloo_2rank(tmp_path: Path, mode: str):
     init_file = tmp_path / f"gloo_{mode}.init"
     out_dir = tmp_path / f"out_{mode}"
     out_dir.mkdir(parents=True, exist_ok=True)
-    mp.spawn(
-        _gloo_worker,
-        args=(2, str(init_file), mode, str(out_dir)),
-        nprocs=2,
-        join=True,
-    )
+    tests_parent = str(Path(__file__).resolve().parent.parent)
+    added_sys_path = tests_parent not in sys.path
+    if added_sys_path:
+        sys.path.insert(0, tests_parent)
+    try:
+        mp.spawn(
+            _gloo_worker,
+            args=(2, str(init_file), mode, str(out_dir)),
+            nprocs=2,
+            join=True,
+        )
+    finally:
+        if added_sys_path and tests_parent in sys.path:
+            sys.path.remove(tests_parent)
 
     r0 = torch.load(out_dir / "rank-0.pt", map_location="cpu", weights_only=False)
     r1 = torch.load(out_dir / "rank-1.pt", map_location="cpu", weights_only=False)

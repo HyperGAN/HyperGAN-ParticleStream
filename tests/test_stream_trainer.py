@@ -40,14 +40,14 @@ def _assert_state_dicts_equal(a: dict[str, Any], b: dict[str, Any], prefix: str 
 
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_tier1_single_process_execution_b1_and_b4_staggered_resets(batch_size: int):
-    """Tier 1 stateful unified_v20 runs for B=1 and B=4 with exact per-slot staggered resets."""
+    """Tier 1 stateful unified_v22 runs for B=1 and B=4 with exact per-slot staggered resets."""
     cfg = make_stream_config(
-        defaults="particlegan:unified_v20",
+        defaults="particlegan:unified_v22",
         batch_size=batch_size,
         steps=6,
         use_memory=True,
         memory_kind="causal_state",
-        engine_args={"stream_recipe": "stateful_unified_v20", "memory_component": "memory"},
+        engine_args={"stream_recipe": "stateful_unified_v22", "memory_component": "memory"},
     )
     exe = SingleProcessExecution(cfg)
     try:
@@ -91,10 +91,42 @@ def test_tier1_single_process_execution_b1_and_b4_staggered_resets(batch_size: i
         exe.shutdown()
 
 
+@pytest.mark.parametrize(
+    "defaults_preset,stream_recipe",
+    [
+        ("particlegan:unified_v20", "stateful_unified_v20"),
+        ("particlegan:unified_v21", "stateful_unified_v21"),
+    ],
+)
+def test_tier1_backward_compat_unified_v20_and_v21(defaults_preset: str, stream_recipe: str):
+    """Tier 1 preserves explicit backward compatibility for legacy unified_v20 and unified_v21 recipes."""
+    cfg = make_stream_config(
+        defaults=defaults_preset,
+        batch_size=2,
+        steps=4,
+        use_memory=True,
+        memory_kind="causal_state",
+        engine_args={"stream_recipe": stream_recipe, "memory_component": "memory"},
+    )
+    exe = SingleProcessExecution(cfg)
+    try:
+        exe.start()
+        for step_idx in range(1, 5):
+            completed = exe.update()
+            assert completed.step == step_idx
+            assert math.isfinite(completed.metrics["d_loss"])
+            assert math.isfinite(completed.metrics["g_loss"])
+            mem = exe._trainer._mem_state
+            assert isinstance(mem, torch.Tensor) and not mem.requires_grad
+            assert mem.shape[0] == 2 and torch.isfinite(mem).all()
+    finally:
+        exe.shutdown()
+
+
 def test_tier1_episode_id_transition_and_dict_memory_output():
     """Episode resets are inferred from episode_id transitions when episode_reset is absent, and dict memory outputs work."""
     cfg = make_stream_config(
-        defaults="particlegan:unified_v20",
+        defaults="particlegan:unified_v22",
         batch_size=4,
         steps=5,
         use_memory=True,
@@ -102,7 +134,7 @@ def test_tier1_episode_id_transition_and_dict_memory_output():
         memory_return_dict=True,
         emit_reset=False,
         emit_episode_id=True,
-        engine_args={"memory_component": "memory"},
+        engine_args={"stream_recipe": "fast_weight_unified_v22", "memory_component": "memory"},
     )
     exe = SingleProcessExecution(cfg)
     try:
@@ -122,7 +154,7 @@ def test_tier1_episode_id_transition_and_dict_memory_output():
 def test_tier1_direct_functional_memory_bindings():
     """Direct FunctionalCausalStateMemory component with explicit batch.mem_state/batch.episode_reset bindings."""
     cfg = make_stream_config(
-        defaults="particlegan:unified_v20",
+        defaults="particlegan:unified_v22",
         batch_size=2,
         steps=4,
         use_memory=True,
@@ -143,7 +175,7 @@ def test_tier1_direct_functional_memory_bindings():
 def test_online_predict_rng_isolation_bit_exact():
     """online_predict=True emits finite online/* metrics without altering training trajectory bit-for-bit."""
     cfg_off = make_stream_config(
-        defaults="particlegan:unified_v20",
+        defaults="particlegan:unified_v22",
         batch_size=4,
         steps=4,
         seed=123,
@@ -151,7 +183,7 @@ def test_online_predict_rng_isolation_bit_exact():
         engine_args={"memory_component": "memory", "online_predict": False},
     )
     cfg_on = make_stream_config(
-        defaults="particlegan:unified_v20",
+        defaults="particlegan:unified_v22",
         batch_size=4,
         steps=4,
         seed=123,
@@ -234,7 +266,7 @@ def test_tier2_prior_manipulator_b1_and_b4(defaults_preset: str, manip_kind: str
 
 @pytest.mark.parametrize(
     "defaults_preset",
-    ["particlegan:unified_v20", "particlestream:gail_core"],
+    ["particlegan:unified_v22", "particlestream:gail_core"],
 )
 def test_checkpoint_resume_bit_exact(tmp_path: Path, defaults_preset: str):
     """Checkpoint at step 3 and resume through SingleProcessExecution matches continuous 6-step run bit-for-bit."""
@@ -371,7 +403,7 @@ def test_cross_topology_batch_size_resume_tier2(tmp_path: Path):
 
 @pytest.mark.parametrize(
     "defaults_preset",
-    ["particlegan:unified_v20", "particlestream:gail_core"],
+    ["particlegan:unified_v22", "particlestream:gail_core"],
 )
 def test_ema_bundle_export_sample_preview_and_eval_snapshot(tmp_path: Path, defaults_preset: str):
     """EMA inference bundle save_bundle + sample + preview snapshot + evaluation_snapshot work for Tier 1 & Tier 2."""

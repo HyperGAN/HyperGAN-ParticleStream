@@ -14,16 +14,36 @@ def test_entry_point_and_defaults_strictly_torch_free():
 import sys
 from hypergan.engine import Engine, get_engine, list_engines, engine_metric_definitions
 from hypergan.config import resolve_config
+from hypergan_particlestream.config import default_stream_recipe_name
 
 assert "particlestream" in list_engines()
 eng = get_engine("particlestream")
 assert isinstance(eng, Engine)
 assert eng.name == "particlestream"
+assert default_stream_recipe_name() == "stateful_unified_v22"
 
-for preset in (None, "stateful_unified_v20", "feature_prior", "gail_core", "stateful_bcap_adam"):
+for preset in (
+    None,
+    "stateful_unified_v22",
+    "fast_weight_unified_v22",
+    "stateful_unified_v21",
+    "stateful_unified_v20",
+    "feature_prior",
+    "gail_core",
+    "stateful_bcap_adam",
+):
     defs = eng.resolve_defaults(preset)
     assert "recipe" in defs
     assert defs["engine"]["name"] == "particlestream"
+    if preset is None:
+        assert defs["engine"]["args"]["stream_recipe"] == "stateful_unified_v22"
+        assert defs["recipe"]["prior_regularizer"] == "unified_v22"
+    elif preset in ("stateful_unified_v22", "fast_weight_unified_v22", "feature_prior", "gail_core"):
+        assert defs["recipe"]["prior_regularizer"] == "unified_v22"
+    elif preset == "stateful_unified_v21":
+        assert defs["recipe"]["prior_regularizer"] == "unified_v21"
+    elif preset == "stateful_unified_v20":
+        assert defs["recipe"]["prior_regularizer"] == "unified_v20"
 
 cfg = resolve_config({
     "defaults": "particlestream:gail_core",
@@ -34,22 +54,25 @@ assert cfg["engine"]["name"] == "particlestream"
 assert cfg["engine"]["args"]["stream_recipe"] == "gail_core"
 assert cfg["engine"]["args"]["prior_manipulator"] == "vector_gail"
 assert cfg["engine"]["args"]["online_predict"] is True
+assert cfg["recipe"]["prior_regularizer"] == "unified_v22"
 
 metric_defs = engine_metric_definitions(cfg)
 assert "online/mse" in metric_defs
 assert "stream/prior_manipulation" in metric_defs
 
-# Orthogonal combination: particlegan defaults + particlestream engine
+# Orthogonal combination: particlegan:unified_v22 defaults + particlestream engine
 ortho = resolve_config({
-    "defaults": "particlegan:unified_v20",
+    "defaults": "particlegan:unified_v22",
     "engine": {
         "name": "particlestream",
-        "args": {"stream_recipe": "stateful_unified_v20", "sync_prior_stats": "master"},
+        "args": {"stream_recipe": "stateful_unified_v22", "sync_prior_stats": "master"},
     },
     "training": {"steps": 10, "batch_size": 4, "device": "cpu"},
 })
+assert ortho["engine"]["args"]["stream_recipe"] == "stateful_unified_v22"
 assert ortho["engine"]["args"]["prior_manipulator"] == "none"
 assert ortho["engine"]["args"]["sync_prior_stats"] == "master"
+assert ortho["recipe"]["prior_regularizer"] == "unified_v22"
 
 assert "torch" not in sys.modules, f"torch was unexpectedly imported!"
 """
