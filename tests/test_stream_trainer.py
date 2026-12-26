@@ -264,19 +264,157 @@ def test_tier2_prior_manipulator_b1_and_b4(defaults_preset: str, manip_kind: str
         exe.shutdown()
 
 
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_tier2_causal_contraction_b1_and_b4(batch_size: int):
+    """Tier 2 VectorCausalContractionPrior runs pure-adversarial unified_v22 for B=1 and B=4 and updates StickBreakingCopyGate."""
+    from particlegan.priors import ManipulatedPrior
+    from particlestream.vector_priors import VectorCausalContractionPrior
+
+    cfg = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=batch_size,
+        steps=6,
+        seed=42,
+        use_memory=True,
+        engine_args={
+            "memory_component": "memory",
+            "online_predict": True,
+            "prior_manipulator_args": {
+                "rff_d_k": 64,
+                "contraction_warmup_steps": 1,
+                "contraction_ramp_steps": 1,
+                "contraction_period": 2,
+                "contraction_phases": [1],
+                "contraction_max_p_self": 1.0,
+            },
+        },
+    )
+    assert cfg["engine"]["args"]["prior_manipulator"] == "vector_causal_contraction"
+    exe = SingleProcessExecution(cfg)
+    try:
+        exe.start()
+        trainer = exe._trainer
+        assert isinstance(trainer, StreamTrainer)
+        assert isinstance(trainer.prior_manipulator, VectorCausalContractionPrior)
+        assert trainer.prior_manipulator.penalty_weight == 0.0
+        assert trainer.manipulated_prior is not None
+        assert trainer.manipulated_prior.has_regularizer is False
+        assert trainer.manipulated_prior.postprocesses_generated is True
+        assert not isinstance(trainer.prior, ManipulatedPrior)
+        assert not isinstance(trainer.ema_prior, ManipulatedPrior)
+
+        # StickBreakingCopyGate trainable params must be registered in opt_g!
+        manip = trainer.prior_manipulator
+        assert manip.copy_gate is not None
+        opt_g_param_ids = {id(p) for grp in trainer.opt_g.param_groups for p in grp["params"]}
+        for p in manip.copy_gate.parameters():
+            assert id(p) in opt_g_param_ids
+        gate_w_init = manip.copy_gate.copy_gate.weight.detach().clone()
+
+        for step_idx in range(1, 7):
+            completed = exe.update()
+            m = completed.metrics
+            assert completed.step == step_idx
+            assert math.isfinite(m["d_loss"])
+            assert math.isfinite(m["g_loss"])
+            assert m["stream/prior_manipulation"] == 0.0
+            assert math.isfinite(m["stream/mean_hit"])
+            assert math.isfinite(m["stream/copy_weight"])
+            assert math.isfinite(m["stream/thermostat_p_drop"])
+            assert math.isfinite(m["stream/self_feed_steps"])
+            assert math.isfinite(m["online/mse"])
+            assert math.isfinite(m["online/l1"])
+            assert manip.diagnostics()["observation_state_retained"] is False
+
+        assert int(manip.online_updates.item()) == 6
+        assert int(manip.self_feed_steps.item()) >= 1
+        assert not torch.equal(gate_w_init, manip.copy_gate.copy_gate.weight), (
+            "StickBreakingCopyGate must receive pure-adversarial updates from opt_g"
+        )
+    finally:
+        exe.shutdown()
+
+
+def test_online_predict_rng_isolation_bit_exact_causal_contraction():
+    """online_predict=True on causal_contraction leaves training weights, RFF memory, and diagnostics bit-exact."""
+    common_args = {
+        "memory_component": "memory",
+        "prior_manipulator_args": {
+            "rff_d_k": 64,
+            "contraction_warmup_steps": 1,
+            "contraction_ramp_steps": 1,
+            "contraction_period": 2,
+            "contraction_phases": [1],
+            "contraction_max_p_self": 1.0,
+        },
+    }
+    cfg_off = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=4,
+        steps=5,
+        seed=123,
+        use_memory=True,
+        engine_args={**common_args, "online_predict": False},
+    )
+    cfg_on = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=4,
+        steps=5,
+        seed=123,
+        use_memory=True,
+        engine_args={**common_args, "online_predict": True},
+    )
+    exe_off = SingleProcessExecution(cfg_off)
+    exe_on = SingleProcessExecution(cfg_on)
+    try:
+        exe_off.start()
+        exe_on.start()
+        for _ in range(5):
+            r_off = exe_off.update()
+            r_on = exe_on.update()
+            assert "online/mse" not in r_off.metrics
+            assert math.isfinite(r_on.metrics["online/mse"])
+            assert math.isfinite(r_on.metrics["online/l1"])
+            assert r_on.metrics["d_loss"] == pytest.approx(r_off.metrics["d_loss"], rel=0.0, abs=0.0)
+            assert r_on.metrics["g_loss"] == pytest.approx(r_off.metrics["g_loss"], rel=0.0, abs=0.0)
+            assert r_on.metrics["stream/mean_hit"] == pytest.approx(
+                r_off.metrics["stream/mean_hit"], rel=0.0, abs=0.0
+            )
+        _assert_state_dicts_equal(exe_off._trainer.graph.state_dict(), exe_on._trainer.graph.state_dict())
+        _assert_state_dicts_equal(exe_off._trainer.prior.state_dict(), exe_on._trainer.prior.state_dict())
+        _assert_state_dicts_equal(
+            exe_off._trainer.prior_manipulator.state_dict(),
+            exe_on._trainer.prior_manipulator.state_dict(),
+        )
+        assert torch.equal(exe_off._trainer._mem_state, exe_on._trainer._mem_state)
+    finally:
+        exe_off.shutdown()
+        exe_on.shutdown()
+
+
 @pytest.mark.parametrize(
     "defaults_preset",
-    ["particlegan:unified_v22", "particlestream:gail_core"],
+    ["particlegan:unified_v22", "particlestream:gail_core", "particlestream:causal_contraction"],
 )
 def test_checkpoint_resume_bit_exact(tmp_path: Path, defaults_preset: str):
     """Checkpoint at step 3 and resume through SingleProcessExecution matches continuous 6-step run bit-for-bit."""
+    extra_engine_args: dict[str, Any] = {"memory_component": "memory", "online_predict": True}
+    if defaults_preset == "particlestream:causal_contraction":
+        extra_engine_args["prior_manipulator_args"] = {
+            "rff_d_k": 64,
+            "contraction_warmup_steps": 1,
+            "contraction_ramp_steps": 1,
+            "contraction_period": 2,
+            "contraction_phases": [1],
+            "contraction_max_p_self": 1.0,
+        }
     cfg = make_stream_config(
         defaults=defaults_preset,
         batch_size=4,
         steps=6,
         seed=99,
         use_memory=True,
-        engine_args={"memory_component": "memory", "online_predict": True},
+        engine_args=extra_engine_args,
     )
     # Continuous 6-step reference
     exe_full = SingleProcessExecution(cfg)
@@ -403,7 +541,7 @@ def test_cross_topology_batch_size_resume_tier2(tmp_path: Path):
 
 @pytest.mark.parametrize(
     "defaults_preset",
-    ["particlegan:unified_v22", "particlestream:gail_core"],
+    ["particlegan:unified_v22", "particlestream:gail_core", "particlestream:causal_contraction"],
 )
 def test_ema_bundle_export_sample_preview_and_eval_snapshot(tmp_path: Path, defaults_preset: str):
     """EMA inference bundle save_bundle + sample + preview snapshot + evaluation_snapshot work for Tier 1 & Tier 2."""
@@ -514,6 +652,160 @@ def test_tier2_unconditioned_c0_and_lazy_batch_context_key(tmp_path: Path):
         res = exe_b.update()
         assert res.step == 3
         assert math.isfinite(res.metrics["g_loss"])
+    finally:
+        exe_b.shutdown()
+
+
+def test_cross_topology_batch_size_resume_causal_contraction(tmp_path: Path):
+    """Elastic batch-size resume (B=4 -> B=2) for causal_contraction pools RFF associative memory and preserves copy_gate."""
+    e_args = {
+        "memory_component": "memory",
+        "prior_manipulator_args": {"rff_d_k": 64},
+    }
+    cfg_b4 = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=4,
+        steps=6,
+        seed=55,
+        use_memory=True,
+        sampling_count=4,
+        engine_args=e_args,
+    )
+    run_dir = tmp_path / "run_cross_b_cc"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_id = "cross-b-cc-run"
+    cfg_sha = fingerprint(cfg_b4)
+
+    exe_a = SingleProcessExecution(cfg_b4)
+    try:
+        info = exe_a.start()
+        (run_dir / "manifest.json").write_text(
+            json.dumps({"run_id": run_id, "config": config_values(cfg_b4), "config_sha256": cfg_sha}),
+            encoding="utf-8",
+        )
+        for _ in range(3):
+            exe_a.update()
+        manip_a = exe_a._trainer.prior_manipulator
+        assert int(manip_a.online_updates.item()) == 3
+        assert manip_a._online_slot_count == 4
+        saved_gate_w = manip_a.copy_gate.copy_gate.weight.detach().clone()
+        ckpt_meta = dict(
+            info.checkpoint_metadata,
+            run_id=run_id,
+            attempt_id="att-1",
+            attempt_index=1,
+            next_sample_sequence=1,
+        )
+        exe_a.checkpoint(run_dir, ckpt_meta)
+    finally:
+        exe_a.shutdown()
+
+    cfg_b2 = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=2,
+        steps=6,
+        seed=55,
+        use_memory=True,
+        sampling_count=4,
+        engine_args=e_args,
+    )
+    exe_b = SingleProcessExecution(cfg_b2)
+    try:
+        restored = exe_b.restore(run_dir, "latest", run_id, cfg_sha)
+        assert restored.step == 3
+        manip_b = exe_b._trainer.prior_manipulator
+        assert int(manip_b.online_updates.item()) == 3
+        assert manip_b._online_slot_count == 2
+        assert exe_b._trainer._mem_state is None
+        assert torch.equal(manip_b.copy_gate.copy_gate.weight, saved_gate_w)
+        # Pooled RFF associative matrices must be nonzero and shape-adapted to B=2!
+        assert manip_b._online_rff_states[0].shape[0] == 2
+        assert float(manip_b._online_rff_states[0].abs().sum().item()) > 0.0
+
+        completed = exe_b.update()
+        assert completed.step == 4
+        assert math.isfinite(completed.metrics["g_loss"])
+        assert exe_b._trainer._mem_state.shape[0] == 2
+        assert int(manip_b.online_updates.item()) == 4
+        assert manip_b._online_slot_count == 2
+    finally:
+        exe_b.shutdown()
+
+
+def test_tier2_causal_contraction_unconditioned_and_lazy_context_resume(tmp_path: Path):
+    """causal_contraction works unconditioned (C=0, B=1) and with lazy context_key='obs' + bit-exact resume."""
+    # Unconditioned C=0, B=1 (strictly pass-through)
+    cfg_c0 = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=1,
+        steps=4,
+        seed=17,
+        use_memory=False,
+        engine_args={"online_predict": True, "prior_manipulator_args": {"rff_d_k": 32}},
+    )
+    exe_c0 = SingleProcessExecution(cfg_c0)
+    try:
+        exe_c0.start()
+        assert exe_c0._trainer.prior_manipulator.context_dim == 0
+        for _ in range(3):
+            res = exe_c0.update()
+            assert math.isfinite(res.metrics["g_loss"])
+            assert math.isfinite(res.metrics["online/mse"])
+        assert int(exe_c0._trainer.prior_manipulator.online_updates.item()) == 3
+    finally:
+        exe_c0.shutdown()
+
+    # Lazy context_dim bound from batch.obs via context_key='obs' + checkpoint/resume
+    cfg_ctx = make_stream_config(
+        defaults="particlestream:causal_contraction",
+        batch_size=2,
+        steps=5,
+        seed=23,
+        obs_dim=8,
+        use_memory=False,
+        engine_args={
+            "context_key": "obs",
+            "online_predict": True,
+            "prior_manipulator_args": {"rff_d_k": 32},
+        },
+    )
+    run_dir = tmp_path / "lazy_ctx_cc_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_id = "lazy-ctx-cc-run"
+    cfg_sha = fingerprint(cfg_ctx)
+
+    exe_a = SingleProcessExecution(cfg_ctx)
+    try:
+        info = exe_a.start()
+        (run_dir / "manifest.json").write_text(
+            json.dumps({"run_id": run_id, "config": config_values(cfg_ctx), "config_sha256": cfg_sha}),
+            encoding="utf-8",
+        )
+        for _ in range(3):
+            exe_a.update()
+        assert exe_a._trainer.prior_manipulator.context_dim == 8
+        assert exe_a._trainer._manipulator_opt is not None
+        ckpt_meta = dict(
+            info.checkpoint_metadata,
+            run_id=run_id,
+            attempt_id="att-1",
+            attempt_index=1,
+            next_sample_sequence=1,
+        )
+        exe_a.checkpoint(run_dir, ckpt_meta)
+    finally:
+        exe_a.shutdown()
+
+    exe_b = SingleProcessExecution(cfg_ctx)
+    try:
+        restored = exe_b.restore(run_dir, "latest", run_id, cfg_sha)
+        assert restored.step == 3
+        assert exe_b._trainer.prior_manipulator.context_dim == 8
+        assert exe_b._trainer._manipulator_opt is not None
+        res = exe_b.update()
+        assert res.step == 4
+        assert math.isfinite(res.metrics["g_loss"])
+        assert int(exe_b._trainer.prior_manipulator.online_updates.item()) == 4
     finally:
         exe_b.shutdown()
 

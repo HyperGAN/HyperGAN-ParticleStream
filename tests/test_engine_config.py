@@ -30,6 +30,7 @@ for preset in (
     "stateful_unified_v20",
     "feature_prior",
     "gail_core",
+    "causal_contraction",
     "stateful_bcap_adam",
 ):
     defs = eng.resolve_defaults(preset)
@@ -38,8 +39,16 @@ for preset in (
     if preset is None:
         assert defs["engine"]["args"]["stream_recipe"] == "stateful_unified_v22"
         assert defs["recipe"]["prior_regularizer"] == "unified_v22"
-    elif preset in ("stateful_unified_v22", "fast_weight_unified_v22", "feature_prior", "gail_core"):
+    elif preset in (
+        "stateful_unified_v22",
+        "fast_weight_unified_v22",
+        "feature_prior",
+        "gail_core",
+        "causal_contraction",
+    ):
         assert defs["recipe"]["prior_regularizer"] == "unified_v22"
+        if preset == "causal_contraction":
+            assert defs["engine"]["args"]["prior_manipulator"] == "vector_causal_contraction"
     elif preset == "stateful_unified_v21":
         assert defs["recipe"]["prior_regularizer"] == "unified_v21"
     elif preset == "stateful_unified_v20":
@@ -59,6 +68,27 @@ assert cfg["recipe"]["prior_regularizer"] == "unified_v22"
 metric_defs = engine_metric_definitions(cfg)
 assert "online/mse" in metric_defs
 assert "stream/prior_manipulation" in metric_defs
+
+# CausalContraction-GAN preset resolution & Observatory metrics (Torch-free)
+cc_cfg = resolve_config({
+    "defaults": "particlestream:causal_contraction",
+    "engine": {"name": "particlestream", "args": {"online_predict": True}},
+    "training": {"steps": 10, "batch_size": 1, "device": "cpu"},
+})
+assert cc_cfg["engine"]["name"] == "particlestream"
+assert cc_cfg["engine"]["args"]["stream_recipe"] == "causal_contraction"
+assert cc_cfg["engine"]["args"]["prior_manipulator"] == "vector_causal_contraction"
+assert cc_cfg["engine"]["args"]["online_predict"] is True
+assert cc_cfg["recipe"]["prior_regularizer"] == "unified_v22"
+
+cc_metric_defs = engine_metric_definitions(cc_cfg)
+assert "online/mse" in cc_metric_defs
+assert "stream/prior_manipulation" in cc_metric_defs
+assert "stream/mean_hit" in cc_metric_defs
+assert "stream/copy_weight" in cc_metric_defs
+assert "stream/thermostat_p_drop" in cc_metric_defs
+assert "stream/self_feed_steps" in cc_metric_defs
+assert "stream/feature_count" not in cc_metric_defs
 
 # Orthogonal combination: particlegan:unified_v22 defaults + particlestream engine
 ortho = resolve_config({
@@ -105,6 +135,83 @@ sync_prior_stats = "merge"
 all_gather_prior_stats = true
 episode_reset_key = "episode_reset"
 target_key = "real"
+
+[data]
+builtin = "gaussian_grid"
+
+[prior]
+kind = "particles"
+z_dim = 4
+num_particles = 32
+
+[networks.generator]
+role = "generator"
+source = "linear(16)\\nleaky_relu(0.2)\\nlinear()"
+input_shape = ["B", 4]
+output_shape = ["B", 2]
+inputs = { x = "latent" }
+
+[networks.critic]
+role = "critic"
+source = "linear(16)\\nleaky_relu(0.2)\\nlinear()"
+input_shape = ["B", 2]
+output_shape = ["B", 1]
+inputs = { x = "candidate" }
+
+[[losses]]
+type = "adversarial"
+critic = "critic"
+
+[[losses]]
+type = "prior"
+
+[train]
+steps = 10
+batch_size = 1
+device = "cpu"
+""",
+        encoding="utf-8",
+    )
+
+    code = f"""
+import sys
+from hypergan.cli import main
+
+rc = main(["validate", {str(toml_path)!r}])
+assert rc == 0, f"validate returned {{rc}}"
+assert "torch" not in sys.modules, "hypergan validate imported torch!"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_cli_hypergan_validate_causal_contraction_toml_torch_free(tmp_path: Path):
+    """`hypergan validate` validates `defaults = "particlestream:causal_contraction"` TOMLs Torch-free."""
+    toml_path = tmp_path / "causal_contraction.toml"
+    toml_path.write_text(
+        """
+format = "hypergan-model/1"
+name = "test/cli-causal-contraction-validate"
+defaults = "particlestream:causal_contraction"
+
+[engine]
+name = "particlestream"
+
+[engine.args]
+stream_recipe = "causal_contraction"
+prior_manipulator = "causal_contraction"
+online_predict = true
+sync_prior_stats = "merge"
+all_gather_prior_stats = true
+
+[engine.args.prior_manipulator_args]
+rff_d_k = 64
+contraction_mode = "clean_d_self_g"
 
 [data]
 builtin = "gaussian_grid"
@@ -229,3 +336,60 @@ def test_validate_engine_args_rejections():
 
     with pytest.raises(ValueError, match="reconstruction_loss"):
         eng.validate_engine_args({"reconstruction_loss": "huber"}, base_cfg)
+
+    # Causal contraction aliases, valid pure-adversarial args, and rejections
+    cc_norm = eng.validate_engine_args(
+        {
+            "stream_recipe": "causal_contraction",
+            "prior_manipulator": "causal_contraction",
+            "reconstruction_weight": 0.0,
+            "reconstruction_loss": "none",
+            "prior_manipulator_args": {"rff_d_k": 64, "contraction_mode": "clean_d_self_g"},
+        },
+        base_cfg,
+    )
+    assert cc_norm["prior_manipulator"] == "vector_causal_contraction"
+    assert cc_norm["stream_recipe"] == "causal_contraction"
+
+    cc_norm_full = eng.validate_engine_args(
+        {"prior_manipulator": "vector_causal_contraction"},
+        base_cfg,
+    )
+    assert cc_norm_full["prior_manipulator"] == "vector_causal_contraction"
+
+    with pytest.raises(ValueError, match="pure-adversarial"):
+        eng.validate_engine_args(
+            {"stream_recipe": "causal_contraction", "reconstruction_weight": 1.0},
+            base_cfg,
+        )
+
+    with pytest.raises(ValueError, match="pure-adversarial"):
+        eng.validate_engine_args(
+            {"prior_manipulator": "causal_contraction", "reconstruction_loss": "mse"},
+            base_cfg,
+        )
+
+    for unsafe_mode in ("clean_d_self_man", "alt_cond_man"):
+        with pytest.raises(ValueError, match="Unsafe contraction_mode"):
+            eng.validate_engine_args(
+                {
+                    "stream_recipe": "causal_contraction",
+                    "prior_manipulator_args": {"contraction_mode": unsafe_mode},
+                },
+                base_cfg,
+            )
+
+    with pytest.raises(ValueError, match="contraction_mode"):
+        eng.validate_engine_args(
+            {
+                "prior_manipulator": "vector_causal_contraction",
+                "prior_manipulator_args": {"contraction_mode": "bogus_mode"},
+            },
+            base_cfg,
+        )
+
+    with pytest.raises(ValueError, match="prior.kind"):
+        eng.validate_engine_args(
+            {"prior_manipulator": "causal_contraction"},
+            {**base_cfg, "prior": {"kind": "gaussian"}},
+        )

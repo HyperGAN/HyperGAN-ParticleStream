@@ -20,7 +20,11 @@ from hypergan.recipes import detach
 from hypergan.training import noise_levels, schedule_learning_rates
 
 from .memory_state import state_batch_size
-from .prior_runtime import StreamStateMixin
+from .prior_runtime import (
+    StreamStateMixin,
+    is_causal_contraction_manipulator,
+    manipulator_replica_digest_state,
+)
 
 
 def _all_gather_tensor(tensor: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -63,11 +67,29 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
 
     def _replica_digest(self) -> str:
         base = super()._replica_digest()
-        if self.prior_manipulator is not None and self._all_gather_prior_stats:
-            export_fn = getattr(self.prior_manipulator, "export_stats_state", None)
-            if callable(export_fn):
-                return self._digest((base, export_fn()))
+        if self.prior_manipulator is not None:
+            manip_state = manipulator_replica_digest_state(
+                self.prior_manipulator,
+                include_stats=self._all_gather_prior_stats,
+            )
+            if manip_state is not None:
+                return self._digest((base, manip_state))
         return base
+
+    def _all_reduce_contraction_rff(self, manipulator: Any) -> None:
+        """Average per-bank RFF associative matrices ``S`` across ranks while keeping per-slot tails rank-local."""
+        if not is_causal_contraction_manipulator(manipulator):
+            return
+        if not manipulator._online_rff_states:
+            return
+        synced: list[torch.Tensor] = []
+        for mem, st in zip(manipulator.rff_bank, manipulator._online_rff_states):
+            s_mat, tail, tlen = mem.unpack_state(st)
+            s_avg = s_mat.detach().contiguous().clone()
+            dist.all_reduce(s_avg, op=dist.ReduceOp.SUM)
+            s_avg.div_(self.world_size)
+            synced.append(mem.pack_state(s_avg, tail, tlen))
+        manipulator._online_rff_states = synced
 
     def _all_reduce_metric_dict(self, metrics: dict[str, float]) -> dict[str, float]:
         if not metrics:
@@ -483,6 +505,9 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                         else self.collectives.unique_indices(gen_ids, num_rows=len(self.prior.z))
                     )
                     self.opt_g.zero_grad(set_to_none=True)
+                    if self._manipulator_opt is not None:
+                        self._scale_manipulator_optimizer_lr(scale)
+                        self._manipulator_opt.zero_grad(set_to_none=True)
                     eval_g_terms = [t for t in terms if t.generator_weight != 0.0] or [terms[0]]
 
                     def remaining_losses(primary_fake, primary_fake_score):
@@ -598,6 +623,9 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                             ):
                                 set_rows(self.prior.z, gen_selected)
                             self._phase("generator loss", lambda: self._finite_loss(g_loss))
+                            aux_for_backward = list(objective_losses)
+                            if self.manipulated_prior.has_regularizer and manip_loss.requires_grad:
+                                aux_for_backward.append(manip_loss)
                             self._phase(
                                 "generator backward",
                                 lambda: _generator_backward(
@@ -606,7 +634,7 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                                     g_adversarial_weighted,
                                     prior_loss,
                                     None,
-                                    [*objective_losses, manip_loss],
+                                    aux_for_backward,
                                 ),
                             )
                     else:
@@ -658,6 +686,9 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                             ):
                                 set_rows(self.prior.z, gen_selected)
                             self._phase("generator loss", lambda: self._finite_loss(g_loss))
+                            aux_for_backward = list(objective_losses)
+                            if self.manipulated_prior.has_regularizer and manip_loss.requires_grad:
+                                aux_for_backward.append(manip_loss)
                             self._phase(
                                 "generator backward",
                                 lambda: _generator_backward(
@@ -666,13 +697,18 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                                     g_adversarial_weighted,
                                     prior_loss,
                                     None,
-                                    [*objective_losses, manip_loss],
+                                    aux_for_backward,
                                 ),
                             )
 
                     self._reduce_protected(self.opt_g)
                     self._reduce_gradients(self.opt_g, "generator/prior/auxiliary")
-                    gen_grad_norm_t = self._grad_norm_scalar(self.program.generator_parameters)
+                    if self._manipulator_opt is not None:
+                        self._reduce_gradients(self._manipulator_opt, "manipulator")
+                    gen_grad_norm_t = self._grad_norm_scalar([
+                        *self.program.generator_parameters,
+                        *self._manipulator_trainable_params(),
+                    ])
                     prior_grad_norm_t = (
                         self._grad_norm_scalar(self.program.prior_checked)
                         if self.program.prior_checked
@@ -680,6 +716,8 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                     )
                     self._sync_unified_v11_g_probe()
                     self._optimizer_step(self.opt_g, "generator")
+                    if self._manipulator_opt is not None:
+                        self._optimizer_step(self._manipulator_opt, "manipulator")
             finally:
                 clear_rows = getattr(self.opt_g, "clear_sampled_rows", None)
                 if callable(clear_rows):
@@ -693,9 +731,20 @@ class ReplicatedStreamTrainer(StreamStateMixin, ReplicatedTrainer):
                     for parameter, flag in zip(module.parameters(), flags):
                         parameter.requires_grad_(flag)
 
-            # All-gather pending (contexts, features) across ranks for bit-exact parity.
+            # Commit pending observations (all-gather or cross-rank RFF mean for bit-exact parity).
             local_ctx, local_feat = self.prior_manipulator.extract_pending_observations()
-            if self._all_gather_prior_stats:
+            if is_causal_contraction_manipulator(self.prior_manipulator):
+                self._commit_prior_observations(
+                    local_ctx,
+                    local_feat,
+                    episode_reset=episode_reset,
+                    fake_d=getattr(self.prior_manipulator, "_pending_fake_d", None),
+                )
+                if self._all_gather_prior_stats:
+                    self._all_reduce_contraction_rff(self.prior_manipulator)
+                    if self._sync_delta_manipulator is not None:
+                        self._all_reduce_contraction_rff(self._sync_delta_manipulator)
+            elif self._all_gather_prior_stats:
                 global_ctx = _all_gather_tensor(local_ctx, self.world_size)
                 global_feat = _all_gather_tensor(local_feat, self.world_size)
                 self._commit_prior_observations(global_ctx, global_feat)

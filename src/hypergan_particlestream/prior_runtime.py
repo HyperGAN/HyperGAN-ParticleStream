@@ -57,6 +57,7 @@ def build_prior_manipulator(
 
     from particlegan.priors import ManipulatedPrior
     from particlestream.vector_priors import (
+        VectorCausalContractionPrior,
         VectorFeatureConditionalPrior,
         VectorGAILConditionalPrior,
     )
@@ -64,6 +65,7 @@ def build_prior_manipulator(
     cls_map = {
         "vector_feature": VectorFeatureConditionalPrior,
         "vector_gail": VectorGAILConditionalPrior,
+        "vector_causal_contraction": VectorCausalContractionPrior,
     }
     cls = cls_map.get(kind)
     if cls is None:
@@ -80,17 +82,35 @@ def build_prior_manipulator(
             recipe_kwargs = dict(prior_kwargs_fn())
 
     # Filter recipe defaults to the target manipulator class so overriding a
-    # GAIL recipe to vector_feature cleanly drops GAIL-only recipe defaults,
-    # while explicit user overrides in prior_manipulator_args remain strictly checked.
+    # recipe cleanly drops incompatible recipe defaults, while explicit user
+    # overrides in prior_manipulator_args remain strictly checked.
     kwargs = _filter_kwargs_for_callable(cls.__init__, recipe_kwargs)
 
     user_kwargs = dict(engine_args.get("prior_manipulator_args") or {})
     kwargs.update(user_kwargs)
 
+    init_params = inspect.signature(cls.__init__).parameters
+    accepts_var_kw = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in init_params.values()
+    )
     if engine_args.get("reconstruction_weight") is not None:
-        kwargs["reconstruction_weight"] = float(engine_args["reconstruction_weight"])
+        rw = float(engine_args["reconstruction_weight"])
+        if accepts_var_kw or "reconstruction_weight" in init_params:
+            kwargs["reconstruction_weight"] = rw
+        elif rw != 0.0:
+            raise ValueError(
+                f"prior_manipulator={kind!r} is strictly pure-adversarial and does not "
+                f"accept nonzero reconstruction_weight={rw!r}"
+            )
     if engine_args.get("reconstruction_loss") is not None:
-        kwargs["reconstruction_loss"] = str(engine_args["reconstruction_loss"])
+        rl = str(engine_args["reconstruction_loss"])
+        if accepts_var_kw or "reconstruction_loss" in init_params:
+            kwargs["reconstruction_loss"] = rl
+        elif rl != "none":
+            raise ValueError(
+                f"prior_manipulator={kind!r} is strictly pure-adversarial and does not "
+                f"accept reconstruction_loss={rl!r}"
+            )
 
     if context_dim_override is not None:
         kwargs["context_dim"] = int(context_dim_override)
@@ -122,6 +142,128 @@ _PER_SLOT_MANIPULATOR_BUFFERS: frozenset[str] = frozenset({
 })
 
 
+def is_causal_contraction_manipulator(manipulator: Any) -> bool:
+    """Return True when ``manipulator`` is a ``VectorCausalContractionPrior``-style module."""
+    return (
+        manipulator is not None
+        and hasattr(manipulator, "rff_bank")
+        and hasattr(manipulator, "_online_rff_states")
+    )
+
+
+def _manipulator_update_count(manipulator: Any) -> int:
+    if manipulator is None:
+        return 0
+    for attr in ("assignment_updates", "online_updates"):
+        val = getattr(manipulator, attr, None)
+        if isinstance(val, torch.Tensor):
+            return int(val.item())
+        if isinstance(val, int):
+            return int(val)
+    return 0
+
+
+def _stats_has_updates(stats: Mapping[str, Any]) -> bool:
+    return (
+        int(stats.get("assignment_updates", 0)) > 0
+        or int(stats.get("feature_count", 0)) > 0
+        or int(stats.get("online_updates", 0)) > 0
+    )
+
+
+def _adapt_online_slots(
+    manipulator: Any,
+    slot_batch_size: int,
+    *,
+    device: torch.device,
+) -> None:
+    """Adapt per-slot ``VectorCausalContractionPrior`` online state for elastic batch-size resume."""
+    if not is_causal_contraction_manipulator(manipulator):
+        return
+    old_slots = int(getattr(manipulator, "_online_slot_count", 0))
+    if old_slots in (0, slot_batch_size):
+        return
+
+    rff_bank = getattr(manipulator, "rff_bank", ())
+    rff_states = getattr(manipulator, "_online_rff_states", [])
+    adapted_rff: list[torch.Tensor] = []
+    for mem, st in zip(rff_bank, rff_states):
+        st_dev = st.detach().to(device=device)
+        s_mat, tail, tlen = mem.unpack_state(st_dev)
+        # Pool learned associative memory across previous slots while resetting per-slot
+        # episode tails (matching _mem_state reset on cross-topology resume).
+        s_mean = (
+            s_mat.mean(dim=0, keepdim=True)
+            .expand(slot_batch_size, *s_mat.shape[1:])
+            .contiguous()
+            .clone()
+        )
+        fresh_tail = torch.zeros(
+            (slot_batch_size, *tail.shape[1:]),
+            device=st_dev.device,
+            dtype=tail.dtype,
+        )
+        fresh_tlen = torch.zeros(
+            (slot_batch_size, *tlen.shape[1:]),
+            device=st_dev.device,
+            dtype=tlen.dtype,
+        )
+        adapted_rff.append(mem.pack_state(s_mean, fresh_tail, fresh_tlen))
+    manipulator._online_rff_states = adapted_rff
+
+    scan_state = getattr(manipulator, "_online_scan_state", None)
+    work_dtype = scan_state.dtype if isinstance(scan_state, torch.Tensor) and scan_state.numel() else torch.float32
+    ctx_dim = int(getattr(manipulator, "context_dim", 0))
+    manipulator._online_slot_count = int(slot_batch_size)
+    manipulator._online_scan_state = torch.zeros((slot_batch_size, ctx_dim), device=device, dtype=work_dtype)
+    manipulator._online_drift_state = torch.zeros((slot_batch_size, ctx_dim), device=device, dtype=work_dtype)
+    manipulator._online_prev_ctx = torch.zeros((slot_batch_size, ctx_dim), device=device, dtype=work_dtype)
+    manipulator._online_has_prev = torch.zeros((slot_batch_size,), device=device, dtype=torch.bool)
+    manipulator._thermo_ring_count = 0
+    if isinstance(getattr(manipulator, "_thermo_target_ring", None), torch.Tensor) and manipulator._thermo_target_ring.numel():
+        manipulator._thermo_target_ring.zero_()
+    if isinstance(getattr(manipulator, "_thermo_hit_ring", None), torch.Tensor) and manipulator._thermo_hit_ring.numel():
+        manipulator._thermo_hit_ring.zero_()
+
+
+def manipulator_replica_digest_state(
+    manipulator: Any,
+    *,
+    include_stats: bool,
+) -> dict[str, Any] | None:
+    """Return the cross-rank shared portion of ``manipulator`` state for ``_replica_digest``."""
+    if manipulator is None:
+        return None
+    out: dict[str, Any] = {}
+    trainable = {
+        name: param.detach()
+        for name, param in manipulator.named_parameters()
+        if param.requires_grad
+    }
+    if trainable:
+        out["trainable_params"] = trainable
+    if include_stats:
+        if is_causal_contraction_manipulator(manipulator):
+            # Hash shared cross-rank RFF associative matrices S and update count while
+            # excluding strictly rank-local per-slot episode traces (scan/drift/prev_ctx/tail).
+            shared_rff = [
+                mem.unpack_state(st)[0].detach()
+                for mem, st in zip(manipulator.rff_bank, manipulator._online_rff_states)
+            ]
+            out["stats"] = {
+                "format": "vector_causal_contraction_shared_v1",
+                "target_dim": getattr(manipulator, "_resolved_target_dim", None),
+                "context_dim": int(getattr(manipulator, "context_dim", 0)),
+                "online_updates": int(manipulator.online_updates.item()),
+                "shared_rff_s": shared_rff,
+            }
+        else:
+            export_fn = getattr(manipulator, "export_stats_state", None)
+            if callable(export_fn):
+                out["stats"] = export_fn()
+    return out if out else None
+
+
 def _serialize_manipulator_state(manipulator: Any) -> dict[str, Any]:
     """Capture full portable state of a ``PriorManipulator`` for bit-exact resume."""
     payload: dict[str, Any] = {
@@ -131,6 +273,13 @@ def _serialize_manipulator_state(manipulator: Any) -> dict[str, Any]:
     export_fn = getattr(manipulator, "export_stats_state", None)
     if callable(export_fn):
         payload["stats_state"] = portable_state(export_fn())
+    for attr, key in (
+        ("_routing_gen", "routing_gen_state"),
+        ("_thermostat_gen", "thermostat_gen_state"),
+    ):
+        gen = getattr(manipulator, attr, None)
+        if isinstance(gen, torch.Generator):
+            payload[key] = gen.get_state().to(device="cpu", copy=True)
     return payload
 
 
@@ -159,14 +308,25 @@ def _restore_manipulator_state(
             else:
                 prepared_sd[key] = val
         manipulator.load_state_dict(prepared_sd, strict=True)
-        return
+        _adapt_online_slots(manipulator, slot_batch_size, device=device)
+    else:
+        # Fallback if only stats_state is present.
+        stats_state = saved.get("stats_state")
+        if isinstance(stats_state, Mapping):
+            merge_fn = getattr(manipulator, "merge_stats_state", None)
+            if callable(merge_fn):
+                merge_fn(state_to_device(dict(stats_state), device), mode="master")
+                _adapt_online_slots(manipulator, slot_batch_size, device=device)
 
-    # Fallback if only stats_state is present.
-    stats_state = saved.get("stats_state")
-    if isinstance(stats_state, Mapping):
-        merge_fn = getattr(manipulator, "merge_stats_state", None)
-        if callable(merge_fn):
-            merge_fn(state_to_device(dict(stats_state), device), mode="master")
+    for attr, key in (
+        ("_routing_gen", "routing_gen_state"),
+        ("_thermostat_gen", "thermostat_gen_state"),
+    ):
+        gen = getattr(manipulator, attr, None)
+        saved_gen = saved.get(key)
+        if isinstance(gen, torch.Generator) and isinstance(saved_gen, torch.Tensor):
+            if saved_gen.shape == gen.get_state().shape and saved_gen.dtype == torch.uint8:
+                gen.set_state(saved_gen.to(device="cpu", copy=True))
 
 
 class StreamStateMixin:
@@ -213,11 +373,105 @@ class StreamStateMixin:
             "context_dim" in (self._engine_args.get("prior_manipulator_args") or {})
         )
         self._resolved_context_dim_override: int | None = None
+        self._manipulator_in_opt_g: bool = False
+        self._manipulator_opt: Any | None = None
+        self._manipulator_opt_base_lr: float = float(config["optimizer"]["lr"])
         self.prior_manipulator, self.manipulated_prior = build_prior_manipulator(
             self._engine_args, self.prior, self.graph, self.device
         )
+        self._register_manipulator_in_opt_g()
         self._sync_delta_manipulator: Any | None = None
         self._reset_sync_delta_manipulator()
+
+    def _manipulator_trainable_params(self) -> list[nn.Parameter]:
+        if self.prior_manipulator is None:
+            return []
+        return [p for p in self.prior_manipulator.parameters() if p.requires_grad]
+
+    def _register_manipulator_in_opt_g(self) -> None:
+        """Register statically initialized ``PriorManipulator`` params (e.g. ``StickBreakingCopyGate``) in ``opt_g``."""
+        manip_params = self._manipulator_trainable_params()
+        if not manip_params:
+            return
+        existing_ids = {
+            id(p) for grp in self.opt_g.param_groups for p in grp["params"]
+        }
+        new_params = [p for p in manip_params if id(p) not in existing_ids]
+        if not new_params:
+            self._manipulator_in_opt_g = True
+            return
+        template = {
+            k: v for k, v in self.opt_g.param_groups[0].items() if k != "params"
+        }
+        router_group = dict(template)
+        router_group["params"] = new_params
+        if "role" in template:
+            router_group["role"] = "router"
+        self.opt_g.add_param_group(router_group)
+        if hasattr(self, "lr_roles") and self.lr_roles:
+            self.lr_roles[0].append("router")
+        if hasattr(self, "base_lrs") and self.base_lrs:
+            self.base_lrs[0].append(float(router_group["lr"]))
+        if hasattr(self.opt_g, "_scalar_geometries"):
+            try:
+                from particlegan._unified_v22 import collect_scalar_geometries
+
+                self.opt_g._scalar_geometries.update(
+                    collect_scalar_geometries((self.prior_manipulator,))
+                )
+            except Exception:
+                pass
+        self._manipulator_in_opt_g = True
+
+    def _ensure_lazy_manipulator_optimizer(self) -> None:
+        """Create a dedicated optimizer for lazily bound ``PriorManipulator`` params without altering ``opt_g`` layout."""
+        if self._manipulator_in_opt_g:
+            return
+        manip_params = self._manipulator_trainable_params()
+        if not manip_params:
+            self._manipulator_opt = None
+            return
+        opt_cfg = self.config.get("optimizer", {})
+        betas = tuple(float(b) for b in opt_cfg.get("betas", (0.0, 0.999)))
+        self._manipulator_opt = torch.optim.Adam(
+            manip_params,
+            lr=self._manipulator_opt_base_lr,
+            betas=betas,
+        )
+
+    def _scale_manipulator_optimizer_lr(self, scale: float) -> None:
+        if self._manipulator_opt is None:
+            return
+        lr = self._manipulator_opt_base_lr * float(scale)
+        for grp in self._manipulator_opt.param_groups:
+            grp["lr"] = lr
+
+    def _apply_manipulator_trainable_params(
+        self,
+        peer_params: Mapping[str, Any] | None,
+        *,
+        blend_weight: float | None = None,
+    ) -> None:
+        if not isinstance(peer_params, Mapping) or self.prior_manipulator is None:
+            return
+        local_params = {
+            name: param
+            for name, param in self.prior_manipulator.named_parameters()
+            if param.requires_grad
+        }
+        if not local_params:
+            return
+        with torch.no_grad():
+            for name, param in local_params.items():
+                src = peer_params.get(name)
+                if not isinstance(src, torch.Tensor) or src.shape != param.shape:
+                    continue
+                src_t = src.detach().to(device=param.device, dtype=param.dtype)
+                if blend_weight is None:
+                    param.data.copy_(src_t)
+                else:
+                    alpha = max(0.0, min(1.0, float(blend_weight)))
+                    param.data.mul_(1.0 - alpha).add_(src_t, alpha=alpha)
 
     def _reset_sync_delta_manipulator(self) -> None:
         """Reset the incremental federated delta accumulator (used in ``sync_prior_stats='merge'``)."""
@@ -231,6 +485,8 @@ class StreamStateMixin:
             self.device,
             context_dim_override=self._resolved_context_dim_override,
         )
+        if shadow is not None:
+            shadow.requires_grad_(False)
         self._sync_delta_manipulator = shadow
 
     def _maybe_bind_lazy_context_dim(self, incoming_context_dim: int) -> None:
@@ -240,7 +496,7 @@ class StreamStateMixin:
             and not self._explicit_context_dim
             and getattr(self.prior_manipulator, "context_dim", 0) == 0
             and int(incoming_context_dim) > 0
-            and int(getattr(self.prior_manipulator, "assignment_updates", torch.zeros(())).item()) == 0
+            and _manipulator_update_count(self.prior_manipulator) == 0
         ):
             self._resolved_context_dim_override = int(incoming_context_dim)
             self.prior_manipulator, self.manipulated_prior = build_prior_manipulator(
@@ -250,19 +506,36 @@ class StreamStateMixin:
                 self.device,
                 context_dim_override=self._resolved_context_dim_override,
             )
+            self._ensure_lazy_manipulator_optimizer()
             self._reset_sync_delta_manipulator()
 
     def _commit_prior_observations(
         self,
         contexts: torch.Tensor,
         features: torch.Tensor,
+        *,
+        episode_reset: torch.Tensor | None = None,
+        fake_d: torch.Tensor | None = None,
     ) -> None:
         """Commit observations to both live manipulator and incremental federation delta tracker."""
         if self.prior_manipulator is None:
             return
-        self.prior_manipulator.commit_observations(contexts, features)
+        extra: dict[str, Any] = {}
+        if episode_reset is not None:
+            extra["episode_reset"] = episode_reset
+        if fake_d is not None:
+            extra["fake_d"] = fake_d
+        live_kwargs = _filter_kwargs_for_callable(
+            self.prior_manipulator.commit_observations, extra
+        )
+        self.prior_manipulator.commit_observations(contexts, features, **live_kwargs)
         if self._sync_delta_manipulator is not None:
-            self._sync_delta_manipulator.commit_observations(contexts, features)
+            delta_kwargs = _filter_kwargs_for_callable(
+                self._sync_delta_manipulator.commit_observations, extra
+            )
+            self._sync_delta_manipulator.commit_observations(
+                contexts, features, **delta_kwargs
+            )
 
     def _prepare_stream_batch(
         self,
@@ -425,6 +698,12 @@ class StreamStateMixin:
             if self.prior_manipulator is not None
             else []
         )
+        saved_diag_buffers: list[tuple[torch.Tensor, torch.Tensor]] = []
+        if self.prior_manipulator is not None:
+            for attr in ("last_mean_hit", "last_copy_weight", "last_thermostat_p_drop"):
+                buf = getattr(self.prior_manipulator, attr, None)
+                if isinstance(buf, torch.Tensor):
+                    saved_diag_buffers.append((buf, buf.detach().clone()))
         prev_probe = getattr(pred_graph, "_probe_hook", None)
         pred_graph._probe_hook = None
         try:
@@ -482,6 +761,9 @@ class StreamStateMixin:
                 mod.training = mode
             for mod, mode in saved_manip_modes:
                 mod.training = mode
+            with torch.no_grad():
+                for buf, prev_val in saved_diag_buffers:
+                    buf.copy_(prev_val)
             restore_rng(rng)
             for name, state in stream_states.items():
                 self.streams[name].set_state(state)
@@ -562,14 +844,25 @@ class StreamStateMixin:
                 metrics["stream/prior_manipulation"] = float(manip_loss_val)
             else:
                 metrics["stream/prior_manipulation"] = 0.0
-            feat_count = getattr(self.prior_manipulator, "feature_count", None)
-            ctx_count = getattr(self.prior_manipulator, "context_count", None)
-            metrics["stream/feature_count"] = (
-                float(feat_count.item()) if isinstance(feat_count, torch.Tensor) else 0.0
-            )
-            metrics["stream/context_count"] = (
-                float(ctx_count.item()) if isinstance(ctx_count, torch.Tensor) else 0.0
-            )
+            if is_causal_contraction_manipulator(self.prior_manipulator):
+                for key, attr in (
+                    ("stream/mean_hit", "last_mean_hit"),
+                    ("stream/copy_weight", "last_copy_weight"),
+                    ("stream/thermostat_p_drop", "last_thermostat_p_drop"),
+                    ("stream/self_feed_steps", "self_feed_steps"),
+                ):
+                    buf = getattr(self.prior_manipulator, attr, None)
+                    val = float(buf.item()) if isinstance(buf, torch.Tensor) else 0.0
+                    metrics[key] = val if math.isfinite(val) else 0.0
+            else:
+                feat_count = getattr(self.prior_manipulator, "feature_count", None)
+                ctx_count = getattr(self.prior_manipulator, "context_count", None)
+                metrics["stream/feature_count"] = (
+                    float(feat_count.item()) if isinstance(feat_count, torch.Tensor) else 0.0
+                )
+                metrics["stream/context_count"] = (
+                    float(ctx_count.item()) if isinstance(ctx_count, torch.Tensor) else 0.0
+                )
         return metrics
 
     # ------------------------------------------------------------------
@@ -596,6 +889,11 @@ class StreamStateMixin:
             "sync_delta_manipulator": (
                 _serialize_manipulator_state(self._sync_delta_manipulator)
                 if self._sync_delta_manipulator is not None
+                else None
+            ),
+            "prior_manipulator_optimizer": (
+                portable_state(self._manipulator_opt.state_dict())
+                if self._manipulator_opt is not None
                 else None
             ),
         }
@@ -682,6 +980,10 @@ class StreamStateMixin:
             else:
                 self._reset_sync_delta_manipulator()
 
+        saved_manip_opt = state.get("prior_manipulator_optimizer")
+        if self._manipulator_opt is not None and isinstance(saved_manip_opt, Mapping):
+            self._manipulator_opt.load_state_dict(dict(saved_manip_opt))
+
     # ------------------------------------------------------------------
     # HyperGAN Optional Federated Sync Hooks (mem_state stays island-local!)
     # ------------------------------------------------------------------
@@ -704,6 +1006,13 @@ class StreamStateMixin:
             "manipulator_kind": self._engine_args["prior_manipulator"],
             "stats": portable_state(export_fn()),
         }
+        trainable = {
+            name: param.detach().to(device="cpu", copy=True)
+            for name, param in self.prior_manipulator.named_parameters()
+            if param.requires_grad
+        }
+        if trainable:
+            payload["trainable_params"] = trainable
         if self._sync_delta_manipulator is not None:
             delta_export_fn = getattr(self._sync_delta_manipulator, "export_stats_state", None)
             if callable(delta_export_fn):
@@ -718,7 +1027,6 @@ class StreamStateMixin:
         weight: float = 1.0,
     ) -> None:
         """Apply/merge federated ``PriorManipulator`` stats according to ``sync_prior_stats``."""
-        del weight
         if state is None or self.prior_manipulator is None:
             return
         if self._sync_prior_stats == "local":
@@ -731,6 +1039,8 @@ class StreamStateMixin:
         if not callable(merge_fn):
             return
 
+        peer_trainable = state.get("trainable_params")
+
         if self._sync_prior_stats == "master":
             if role == "master":
                 # Master's own stats remain authoritative; ignore incoming worker stats.
@@ -741,6 +1051,7 @@ class StreamStateMixin:
                 merge_fn = getattr(self.prior_manipulator, "merge_stats_state", None)
                 if callable(merge_fn):
                     merge_fn(state_to_device(dict(peer_stats), self.device), mode="master")
+            self._apply_manipulator_trainable_params(peer_trainable, blend_weight=None)
             return
 
         if self._sync_prior_stats == "merge":
@@ -751,14 +1062,16 @@ class StreamStateMixin:
                 incoming = state.get("delta_stats")
                 if not isinstance(incoming, Mapping):
                     incoming = state.get("stats")
-                if isinstance(incoming, Mapping) and (
-                    int(incoming.get("assignment_updates", 0)) > 0
-                    or int(incoming.get("feature_count", 0)) > 0
-                ):
+                if isinstance(incoming, Mapping) and _stats_has_updates(incoming):
+                    was_untouched = _manipulator_update_count(self.prior_manipulator) == 0
                     self._maybe_bind_lazy_context_dim(int(incoming.get("context_dim", 0)))
                     merge_fn = getattr(self.prior_manipulator, "merge_stats_state", None)
                     if callable(merge_fn):
                         merge_fn(state_to_device(dict(incoming), self.device), mode="merge")
+                    self._apply_manipulator_trainable_params(
+                        peer_trainable,
+                        blend_weight=None if was_untouched else weight,
+                    )
             else:
                 # Worker adopts Master's cumulative merged snapshot and resets its
                 # incremental delta accumulator for the next round.
@@ -768,5 +1081,6 @@ class StreamStateMixin:
                     merge_fn = getattr(self.prior_manipulator, "merge_stats_state", None)
                     if callable(merge_fn):
                         merge_fn(state_to_device(dict(master_stats), self.device), mode="master")
+                self._apply_manipulator_trainable_params(peer_trainable, blend_weight=None)
                 self._reset_sync_delta_manipulator()
             return

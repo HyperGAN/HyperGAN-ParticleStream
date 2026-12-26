@@ -20,6 +20,8 @@ PRIOR_MANIPULATOR_ALIASES: dict[str, str] = {
     "vector_feature": "vector_feature",
     "gail": "vector_gail",
     "vector_gail": "vector_gail",
+    "causal_contraction": "vector_causal_contraction",
+    "vector_causal_contraction": "vector_causal_contraction",
 }
 
 ALLOWED_ENGINE_ARGS: frozenset[str] = frozenset({
@@ -274,6 +276,32 @@ def validate_stream_engine_args(
             raise ValueError(
                 f"engine.args.reconstruction_loss must be one of ({allowed}), got {reconstruction_loss!r}"
             )
+
+    if prior_manipulator == "vector_causal_contraction":
+        if reconstruction_weight is not None and reconstruction_weight != 0.0:
+            raise ValueError(
+                "engine.args.prior_manipulator='vector_causal_contraction' is strictly "
+                "pure-adversarial: reconstruction_weight must be 0.0 or null"
+            )
+        if reconstruction_loss is not None and reconstruction_loss != "none":
+            raise ValueError(
+                "engine.args.prior_manipulator='vector_causal_contraction' is strictly "
+                "pure-adversarial: reconstruction_loss must be 'none' or null"
+            )
+        if "contraction_mode" in prior_manipulator_args:
+            cmode = prior_manipulator_args["contraction_mode"]
+            recipes_mod = _load_particlestream_recipes_module()
+            valid_modes = tuple(getattr(recipes_mod, "VALID_CONTRACTION_MODES", ("off", "clean_d_self_g")))
+            unsafe_modes = tuple(getattr(recipes_mod, "UNSAFE_CONTRACTION_MODES", ("clean_d_self_man", "alt_cond_man")))
+            if cmode in unsafe_modes:
+                raise ValueError(
+                    f"Unsafe contraction_mode {cmode!r} is rejected; choose from {valid_modes}"
+                )
+            if not isinstance(cmode, str) or cmode not in valid_modes:
+                raise ValueError(
+                    f"engine.args.prior_manipulator_args.contraction_mode must be one of "
+                    f"{valid_modes}, got {cmode!r}"
+                )
 
     # 3. Functional memory component & batch key bindings.
     components = None

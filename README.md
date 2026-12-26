@@ -8,7 +8,7 @@ HyperGAN trainer-level engine plugin (`particlestream`) bringing ParticleStream'
 pip install hypergan-particlestream
 ```
 
-Installing `hypergan-particlestream` registers the `particlestream` engine under the `hypergan.engines` entry-point group (`particlestream = "hypergan_particlestream:StreamEngine"`). Requires `hypergan>=2.9.0,<3` and `particlestream>=0.4.0` (targeting ParticleGAN `0.20.0` / `unified_v22`).
+Installing `hypergan-particlestream` registers the `particlestream` engine under the `hypergan.engines` entry-point group (`particlestream = "hypergan_particlestream:StreamEngine"`). Requires `hypergan>=2.10.1,<3` and `particlestream>=0.5.0` (targeting ParticleGAN `0.20.1` / `unified_v22`).
 
 ## Features
 
@@ -16,7 +16,7 @@ Installing `hypergan-particlestream` registers the `particlestream` engine under
 - **Any Batch Size (`B >= 1`) Lockstep Episode Slots**: Single-stream (`B=1`) and vectorized parallel-episode (`B>1`) training with detached per-slot `mem_state[B, ...]` and selective per-slot `episode_reset[B]` (or `episode_id` transition) resets.
 - **Tier 1 & Tier 2 Recipes**:
   - **Tier 1**: Run any ParticleGAN recipe (`unified_v22`, `unified_v21`, `unified_v20`, `bcap_adam`, etc.) with functional episode memory and pre-update `online_predict` metrics.
-  - **Tier 2**: Activate `VectorFeatureConditionalPrior` (`feature_prior`) or `VectorGAILConditionalPrior` (`gail_core`) via `ManipulatedPrior` (defaulting to `unified_v22`) while preserving unwrapped base storage priors for HyperGAN EMA bundles, previews, and interval evaluations.
+  - **Tier 2**: Activate `VectorFeatureConditionalPrior` (`feature_prior`), `VectorGAILConditionalPrior` (`gail_core`), or the strictly pure-adversarial `VectorCausalContractionPrior` (`causal_contraction`, combining causal decay-reset scans, multi-scale zero-norm RFF Delta-Rule memory, `StickBreakingCopyGate`, self-regulating Dirac thermostat, and `clean_d_self_g` rollout contraction) via `ManipulatedPrior` (defaulting to `unified_v22`) while preserving unwrapped base storage priors for HyperGAN EMA bundles, previews, and interval evaluations.
 - **Bit-Exact Checkpointing & Elastic Resume**: Persists detached `mem_state`, episode tracking, online-prediction RNG, and prior manipulator state under HyperGAN's `engine_state` hook.
 - **Federated & Synchronized Multi-GPU**:
   - Federated islands (`SingleDeviceIsland` / `ReplicatedIsland`) support `sync_prior_stats` in `("merge", "master", "local")` with incremental multi-round delta tracking and strictly island-local `mem_state`.
@@ -42,11 +42,11 @@ sync_prior_stats = "merge"
 all_gather_prior_stats = true
 ```
 
-Or resolve a full ParticleStream preset directly:
+Or resolve a full ParticleStream preset directly (for example `gail_core` or `causal_contraction`):
 
 ```toml
 format = "hypergan-model/1"
-defaults = "particlestream:gail_core"
+defaults = "particlestream:causal_contraction"
 
 [engine]
 name = "particlestream"
@@ -62,9 +62,9 @@ all_gather_prior_stats = true
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `stream_recipe` | `null` | Named preset from `particlestream.list_stream_recipes()` (default `stateful_unified_v22`, plus `fast_weight_unified_v22`, `feature_prior`, `gail_core`, `stateful_unified_v21`, `stateful_unified_v20`, `stateful_bcap_adam`, etc.) |
-| `prior_manipulator` | inherited / `"none"` | `"none"`, `"feature"` / `"vector_feature"`, or `"gail"` / `"vector_gail"` |
-| `prior_manipulator_args` | `{}` | Optional keyword overrides forwarded to `Vector*ConditionalPrior` |
+| `stream_recipe` | `null` | Named preset from `particlestream.list_stream_recipes()` (default `stateful_unified_v22`, plus `fast_weight_unified_v22`, `feature_prior`, `gail_core`, `causal_contraction`, `stateful_unified_v21`, `stateful_unified_v20`, `stateful_bcap_adam`, etc.) |
+| `prior_manipulator` | inherited / `"none"` | `"none"`, `"feature"` / `"vector_feature"`, `"gail"` / `"vector_gail"`, or `"causal_contraction"` / `"vector_causal_contraction"` |
+| `prior_manipulator_args` | `{}` | Optional keyword overrides forwarded to `Vector*ConditionalPrior` / `VectorCausalContractionPrior` |
 | `memory_component` | `null` | Component name in `[networks]`/`[components]` implementing functional memory |
 | `mem_state_key` | `"mem_state"` | Batch key injected with detached packed `Tensor[B, state_dim]` |
 | `episode_reset_key` | `"episode_reset"` | Batch key for `BoolTensor[B]` per-slot episode resets |

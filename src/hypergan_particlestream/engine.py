@@ -58,6 +58,37 @@ MANIPULATOR_METRIC_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
 }
 
+CONTRACTION_METRIC_DEFINITIONS: dict[str, dict[str, Any]] = {
+    "stream/mean_hit": {
+        "label": "RFF memory mean hit",
+        "unit": "fraction",
+        "panel": "Stream",
+        "direction": "none",
+        "description": "Mean multi-scale RFF Delta-Rule memory hit score.",
+    },
+    "stream/copy_weight": {
+        "label": "Copy-gate recall weight",
+        "unit": "fraction",
+        "panel": "Stream",
+        "direction": "none",
+        "description": "Mean total stick-breaking copy-gate recall blend weight.",
+    },
+    "stream/thermostat_p_drop": {
+        "label": "Dirac thermostat drop prob",
+        "unit": "fraction",
+        "panel": "Stream",
+        "direction": "none",
+        "description": "Self-regulating Dirac thermostat memory drop probability during training.",
+    },
+    "stream/self_feed_steps": {
+        "label": "Self-feed contraction steps",
+        "unit": "steps",
+        "panel": "Stream",
+        "direction": "none",
+        "description": "Cumulative steps where causal self-feeding rollout contraction activated.",
+    },
+}
+
 ONLINE_METRIC_DEFINITIONS: dict[str, dict[str, Any]] = {
     "online/mse": {
         "label": "Online pre-update MSE",
@@ -114,7 +145,14 @@ class StreamEngine:
             args = extract_engine_args(config)
         except Exception:
             args = {}
-        if args.get("prior_manipulator", "none") != "none":
+        manip_kind = args.get("prior_manipulator", "none")
+        if manip_kind == "vector_causal_contraction":
+            defs["stream/prior_manipulation"] = dict(
+                MANIPULATOR_METRIC_DEFINITIONS["stream/prior_manipulation"]
+            )
+            for key, spec in CONTRACTION_METRIC_DEFINITIONS.items():
+                defs[key] = dict(spec)
+        elif manip_kind != "none":
             for key, spec in MANIPULATOR_METRIC_DEFINITIONS.items():
                 defs[key] = dict(spec)
         if args.get("online_predict", False):

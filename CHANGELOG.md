@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+### Added
+- Full support for `ParticleStream 0.5.0`'s strictly pure-adversarial `VectorCausalContractionPrior` and `causal_contraction` recipe preset (`defaults = "particlestream:causal_contraction"` and `prior_manipulator = "causal_contraction"` / `"vector_causal_contraction"`):
+  - Strictly Torch-free config resolution, validation (rejecting nonzero `reconstruction_weight`, non-`"none"` `reconstruction_loss`, and unsafe `contraction_mode` values at `hypergan validate` time), and Observatory metric definitions (`stream/mean_hit`, `stream/copy_weight`, `stream/thermostat_p_drop`, `stream/self_feed_steps`).
+  - Automatic registration of `StickBreakingCopyGate` trainable parameters in `opt_g` (`role = "router"`, using HyperGAN/ParticleGAN's Law 5 single-backward `backward_with_protected` fast path when `has_regularizer` is `False`) plus a dedicated fallback optimizer for lazily bound `context_dim` runs so checkpoint and federated optimizer schemas stay invariant.
+  - Full `episode_reset` and `fake_d` propagation to `VectorCausalContractionPrior.commit_observations(...)`, RNG-isolated `online_predict=True` without diagnostic buffer side effects, bit-exact checkpoint/resume (preserving `_routing_gen` and `_thermostat_gen` RNG streams), and elastic cross-topology batch-size resume (`B=4 -> B=2`) that pools learned RFF associative matrices across slots while resetting per-slot episode traces.
+  - Federated `SingleDeviceIsland` synchronization (`merge`, `master`, `local`) with multi-round delta tracking (`online_updates` + `trainable_params` sync, zero double-counting, island-local `mem_state`) and 2-rank Gloo `ReplicatedStreamTrainer` parity (cross-rank `StickBreakingCopyGate` gradient AllReduce and per-bank RFF `S`-matrix averaging with rank-local episode traces).
+- Expanded CPU test suite covering Torch-free `causal_contraction` defaults/validation, `StreamTrainer` training (`B=1` and `B=4`), `StickBreakingCopyGate` pure-adversarial updates, `online_predict` bit-exact RNG isolation, bit-exact checkpoint/resume, elastic cross-topology batch-size adaptation, lazy `context_dim` binding, EMA bundle/preview/eval snapshots, federated multi-round sync (`merge`/`master`/`local`), and 2-rank Gloo `ReplicatedStreamTrainer` parity.
+
+### Changed
+- Upgraded package dependency pins to `hypergan>=2.10.1,<3` and `particlestream>=0.5.0`, targeting `ParticleGAN 0.20.1` (`unified_v22`).
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

@@ -38,10 +38,11 @@ class StreamTrainer(StreamStateMixin, ReferenceTrainer):
       functional episode memory ``mem_state[B, ...]``, selective
       ``episode_reset[B]`` handling, and optional pre-update ``online_predict``
       metrics.
-    - Tier 2: activates a ``PriorManipulator`` (``VectorFeatureConditionalPrior``
-      or ``VectorGAILConditionalPrior``) via ``ManipulatedPrior`` while keeping
-      ``self.prior`` / ``self.ema_prior`` as clean base storage priors for
-      ``artifacts.save_bundle``, ``preview_worker``, and ``federated``.
+    - Tier 2: activates a ``PriorManipulator`` (``VectorFeatureConditionalPrior``,
+      ``VectorGAILConditionalPrior``, or ``VectorCausalContractionPrior``) via
+      ``ManipulatedPrior`` while keeping ``self.prior`` / ``self.ema_prior`` as
+      clean base storage priors for ``artifacts.save_bundle``, ``preview_worker``,
+      and ``federated``.
     """
 
     def _initialize(self, config: dict[str, Any]) -> None:
@@ -391,6 +392,9 @@ class StreamTrainer(StreamStateMixin, ReferenceTrainer):
             try:
                 with thermal_scope:
                     self.opt_g.zero_grad(set_to_none=True)
+                    if self._manipulator_opt is not None:
+                        self._scale_manipulator_optimizer_lr(scale)
+                        self._manipulator_opt.zero_grad(set_to_none=True)
                     with phase_cm("generator"):
                         z_g, ids_g, context_g = self._draw_manipulated(
                             batch, generator_latent_draw, batch_size=batch_size
@@ -466,7 +470,9 @@ class StreamTrainer(StreamStateMixin, ReferenceTrainer):
                     ):
                         set_rows(self.prior.z, ids_g)
 
-                    aux_for_backward = [*objective_losses, manip_loss]
+                    aux_for_backward = list(objective_losses)
+                    if self.manipulated_prior.has_regularizer and manip_loss.requires_grad:
+                        aux_for_backward.append(manip_loss)
                     _generator_backward(
                         self,
                         g_loss,
@@ -475,7 +481,10 @@ class StreamTrainer(StreamStateMixin, ReferenceTrainer):
                         None,
                         aux_for_backward,
                     )
-                    gen_checked = list(program.generator_parameters)
+                    gen_checked = [
+                        *program.generator_parameters,
+                        *self._manipulator_trainable_params(),
+                    ]
                     prior_checked = list(program.prior_checked) if program.prior_checked else []
                     self._refuse_nonfinite(
                         g_loss,
@@ -491,6 +500,8 @@ class StreamTrainer(StreamStateMixin, ReferenceTrainer):
                         p_grads = [p.grad.detach() for p in prior_checked if p.grad is not None]
                         prior_grad_norm_t = _grad_l2_norm(p_grads, zero_scalar)
                     self.opt_g.step()
+                    if self._manipulator_opt is not None:
+                        self._manipulator_opt.step()
             finally:
                 clear_rows = getattr(self.opt_g, "clear_sampled_rows", None)
                 if callable(clear_rows):
@@ -506,7 +517,12 @@ class StreamTrainer(StreamStateMixin, ReferenceTrainer):
 
             # Commit observations only after D and G updates succeeded cleanly.
             pending_ctx, pending_feat = self.prior_manipulator.extract_pending_observations()
-            self._commit_prior_observations(pending_ctx, pending_feat)
+            self._commit_prior_observations(
+                pending_ctx,
+                pending_feat,
+                episode_reset=episode_reset,
+                fake_d=getattr(self.prior_manipulator, "_pending_fake_d", None),
+            )
 
         update_ema(self.ema_graph, self.graph, settings["ema"])
         update_ema(self.ema_prior, self.prior, settings["ema"])
